@@ -76,7 +76,7 @@ public:
                 delay(50);
             }
         #else
-            digitalWrite(LED_BUILTIN, HIGH);
+            digitalWrite(LED_BUILTIN, LED_DEFAULT);
         #endif
     }
 
@@ -144,7 +144,7 @@ public:
                           delay(1);
                         }
                     #else
-                        digitalWrite(LED_BUILTIN, HIGH);
+                        digitalWrite(LED_BUILTIN, LED_DEFAULT);
                     #endif
                 #endif
 
