@@ -8,17 +8,57 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-duco}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-duco}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
-      - ./db:/var/lib/postgresql
+      - postgres_data:/var/lib/postgresql
     networks:
-      - backend_net
+      - duco_net
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 30s
       timeout: 10s
       retries: 3
 
+  redis:
+    image: redis:7-alpine
+    container_name: duco_redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - duco_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    build:
+      context: ./infra/caddy
+    container_name: duco_proxy
+    restart: unless-stopped
+    environment:
+      DUCO_GATEWAY_HOST: ${DUCO_GATEWAY_HOST:-host.docker.internal}
+    ports:
+      - "2806-2815:2806-2815"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - duco_net
+
 networks:
-  backend_net:
+  duco_net:
     driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  caddy_data:
+  caddy_config:

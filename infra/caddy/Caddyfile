@@ -1,0 +1,63 @@
+{
+	layer4 {
+		:2806 {
+			route {
+				proxy tcp/{$DUCO_GATEWAY_HOST:host.docker.internal}:2806
+			}
+		}
+
+		:2807 {
+			route {
+				proxy tcp/{$DUCO_GATEWAY_HOST:host.docker.internal}:2807
+			}
+		}
+
+		:2808 {
+			route {
+				proxy tcp/{$DUCO_GATEWAY_HOST:host.docker.internal}:2808
+			}
+		}
+
+		:2809 {
+			route {
+				proxy tcp/{$DUCO_GATEWAY_HOST:host.docker.internal}:2809
+			}
+		}
+
+		:2810 {
+			route {
+				proxy tcp/{$DUCO_GATEWAY_HOST:host.docker.internal}:2810
+			}
+		}
+
+		:2811 {
+			route {
+				proxy tcp/{$DUCO_GATEWAY_HOST:host.docker.internal}:2811
+			}
+		}
+
+		:2812 {
+			route {
+				proxy tcp/{$DUCO_GATEWAY_HOST:host.docker.internal}:2812
+			}
+		}
+
+		:2813 {
+			route {
+				proxy tcp/{$DUCO_GATEWAY_HOST:host.docker.internal}:2813
+			}
+		}
+
+		:2814 {
+			route {
+				proxy tcp/{$DUCO_GATEWAY_HOST:host.docker.internal}:2814
+			}
+		}
+
+		:2815 {
+			route {
+				proxy tcp/{$DUCO_GATEWAY_HOST:host.docker.internal}:2815
+			}
+		}
+	}
+}
