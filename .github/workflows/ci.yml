@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master-server
+      - main
+  pull_request:
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Check lockfile is up to date
+        run: uv lock --check
+
+      - name: Sync dependencies
+        run: uv sync --locked --dev
+
+      - name: Ruff check
+        run: uv run --frozen ruff check .
+
+      - name: Ruff format
+        run: uv run --frozen ruff format --check .
+
+      - name: Mypy
+        run: uv run --frozen mypy
+
+      - name: Pytest
+        run: uv run --frozen pytest --cov=duco_server --cov-report=term-missing --cov-fail-under=80
+
+      - name: pip-audit
+        run: uv run --frozen pip-audit

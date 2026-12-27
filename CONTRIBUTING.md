@@ -2,13 +2,13 @@
 
 Welcome to the Duino-Coin Master Server contribution guide!
 
-Before you begin, please read and follow all the instructions in this document so your contribution can be integrated smoothly.
+Before you start, read this document so your contribution can be integrated smoothly.
 
 ---
 
 ## Preparing the Environment
 
-1. **Fork** this repository using the `Fork` button at the top.
+1. **Fork** this repository.
 
 2. **Clone your fork locally**:
 ```bash
@@ -16,55 +16,59 @@ git clone https://github.com/YOUR_USERNAME/duco-main
 cd duco-main
 ```
 
-3. **Install Rust**
+3. **Install [uv](https://docs.astral.sh/uv/) and [lefthook](https://github.com/evilmartians/lefthook)**.
 
-Make sure you have the latest stable Rust toolchain installed:
+Python 3.12+ is managed automatically by `uv` (do not install it manually).
+
+4. **Install project dependencies**:
 ```bash
-rustup install stable
-rustup default stable
+uv sync
 ```
 
-Verify the installation:
-```bash
-rustc --version
-cargo --version
-```
-
-4. **Install project dependencies**
-
-Rust dependencies are managed automatically by Cargo:
-```bash
-cargo fetch
-```
-
-5. **Configure [Lefthook](https://github.com/evilmartians/lefthook)**  
-This is mandatory to ensure code consistency:
+5. **Install git hooks** (mandatory):
 ```bash
 lefthook install
 ```
 
----
-
-## Code Style & Formatting
-
-Before committing, ensure your code is properly formatted and linted:
-
+6. **Start PostgreSQL 18** (optional, for integration work):
 ```bash
-cargo fmt
-cargo clippy --all-targets --all-features -- -D warnings
+docker compose up -d
 ```
 
-These checks are also enforced automatically by Lefthook.
+---
+
+## Code Quality & Tests
+
+Run the full check suite before committing:
+
+```bash
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy
+uv run pytest --cov=duco_server --cov-report=term-missing
+```
+
+Lefthook runs these automatically:
+
+- **pre-commit**: `uv lock --check`, `ruff check`, `ruff format --check`, `mypy` (on staged Python files).
+- **pre-push**: `pytest` with a minimum coverage of 80% and `pip-audit`.
+
+### Dependencies
+
+- Add or update dependencies with `uv add` / `uv add --dev` (never edit `uv.lock` by hand).
+- Keep the lockfile in sync: `uv lock --check` must pass before committing.
+- Refresh dependencies: `uv lock --upgrade` and re-run the check suite.
+- CI and weekly Dependabot runs keep Python, Docker images and GitHub Actions up to date.
 
 ---
 
 ## Commit Conventions
 
-* We use the [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) standard.
-* **Do not use emojis** in commit messages.
-* Lefthook will validate commit messages automatically.
-* The standard format is:
+- Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
+- Do not use emojis.
+- Lefthook validates commit messages automatically.
 
+Format:
 ```
 <type>(optional scope): description
 ```
@@ -78,26 +82,18 @@ feat(network): add connection rate limiting
 
 ## Pull Requests
 
-1. Always work on a new branch created from `main`:
+1. Work on a new branch created from `master-server`:
 ```bash
 git checkout -b feat/your-feature-name
 ```
 
-2. Make sure your code passes formatting, linting, and tests:
-```bash
-cargo fmt
-cargo clippy
-cargo test
-```
+2. Make sure the quality suite and tests pass.
 
-3. Write a clear and concise description in the pull request:
-   - What was changed
-   - Why it was changed
+3. Write a clear PR description:
+   - What changed
+   - Why it changed
 
-4. Name the pull request consistently with the main commit message  
-   (following **Conventional Commits**).
-
-5. Wait for review. You may be asked to update your code if it does not meet the project's standards or guidelines.
+4. Name the PR consistently with the commit convention.
 
 ---
 

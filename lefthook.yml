@@ -1,3 +1,30 @@
+pre-commit:
+  parallel: true
+  jobs:
+    - name: uv lock check
+      run: uv lock --check
+
+    - name: ruff check
+      glob: "*.py"
+      run: uv run --frozen ruff check {staged_files}
+
+    - name: ruff format
+      glob: "*.py"
+      run: uv run --frozen ruff format --check {staged_files}
+
+    - name: mypy
+      glob: "*.py"
+      run: sh -c 'if [ -d src ]; then uv run --frozen mypy; fi'
+
+pre-push:
+  parallel: false
+  jobs:
+    - name: pytest
+      run: uv run --frozen pytest --cov=duco_server --cov-report=term-missing --cov-fail-under=80
+
+    - name: pip-audit
+      run: uv run --frozen pip-audit
+
 prepare-commit-msg:
   commands:
     conventional-commits-prepare:

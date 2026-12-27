@@ -1,13 +1,12 @@
 services:
   postgres:
-    image: postgres:15-alpine
+    image: postgres:18-alpine
     container_name: duco_db
     restart: unless-stopped
     environment:
-      POSTGRES_DB: duco
-      POSTGRES_USER: duco
-      POSTGRES_PASSWORD: duco
-      PGDATA: /var/lib/postgresql/data/pgdata
+      POSTGRES_DB: ${POSTGRES_DB:-duco}
+      POSTGRES_USER: ${POSTGRES_USER:-duco}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-duco}
     ports:
       - "5432:5432"
     volumes:
@@ -15,7 +14,7 @@ services:
     networks:
       - backend_net
     healthcheck:
-      test: [ "CMD-SHELL", "pg_isready -U postgres" ]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 30s
       timeout: 10s
       retries: 3
