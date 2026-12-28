@@ -1,0 +1,1 @@
+"""Parameterized PostgreSQL repositories."""
