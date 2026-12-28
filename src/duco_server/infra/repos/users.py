@@ -1,6 +1,7 @@
 """Users repository."""
 
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 from duco_server.infra.db import Database
 
@@ -52,3 +53,14 @@ class UserRepository:
                 expected_password_hash,
             )
         return updated is not None
+
+    async def get_balance(self, username: str) -> Decimal | None:
+        """Fetch a user's balance, returning None when the account does not exist."""
+        async with self._database.acquire() as connection:
+            balance = await connection.fetchval(
+                "SELECT balance FROM users WHERE username = $1",
+                username,
+            )
+        if balance is None:
+            return None
+        return Decimal(str(balance))

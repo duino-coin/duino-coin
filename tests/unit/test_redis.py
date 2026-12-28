@@ -5,6 +5,7 @@ from redis.asyncio import Redis as AsyncRedis
 from duco_server.infra.redis import (
     DEFAULT_HEALTH_CHECK_INTERVAL_SECONDS,
     DEFAULT_SOCKET_TIMEOUT_SECONDS,
+    balance_key,
     create_redis_client,
     job_key,
     miner_key,
@@ -17,6 +18,7 @@ def test_key_namespaces() -> None:
     assert session_key("abc") == "session:abc"
     assert rate_limit_key("ip", "127.0.0.1") == "rl:ip:127.0.0.1"
     assert rate_limit_key("user", "alice") == "rl:user:alice"
+    assert balance_key("alice") == "balance:alice"
     assert miner_key("thread-1") == "miner:thread-1"
     assert job_key("job-1") == "job:job-1"
 

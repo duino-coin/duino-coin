@@ -89,8 +89,10 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
     hash so concurrent logins cannot overwrite each other and a concurrent password
     change is never clobbered. Banned accounts are rejected after password verification
     without updating the hash or creating a session.
-  - `BALA`: balance from Redis cache (`balance:{user}`, TTL 5 s, invalidated on write) or
-    from PostgreSQL.
+  - `BALA`: `BalanceHandler` validates the session token in Redis; the response format is
+    the legacy numeric string. Reads `balance:{user}` (TTL 5 s) and on a miss loads
+    `users.balance` from PostgreSQL and populates the cache. Malformed cache entries are
+    deleted and reloaded; writes in other handlers must call `BalanceCache.invalidate`.
   - `UEXI`, `GTXL` (paginated and limited).
   - `DISC`: authenticated admin only.
   - `PoolSync`, `PoolLogin`, `PoolLoginAdd`, `PoolLoginRemove`: HMAC/mTLS authentication,
@@ -129,13 +131,16 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 
 - `db.py`: `asyncpg` pool (min 5 / max 20 connections per replica), transaction helpers
   and timeouts.
-- `redis.py`: `redis.asyncio` client with namespaces `session:`, `rl:`, `miner:`, `job:`.
+- `redis.py`: `redis.asyncio` client with namespaces `session:`, `rl:`, `balance:`,
+  `miner:`, `job:`.
+- `gateway/balance_cache.py`: `balance:{user}` cache with 5 s TTL, decimal formatting
+  without scientific notation or trailing zeros, and invalidation for balance writes.
 - `repos/`: SQL always parameterized (`$1`, `$2`...), no concatenation, no `SELECT *`;
   one module per aggregate (`users`, `transactions`, `blocks`, `pools`, `alts`, `prices`).
-  `users.py` provides `get_auth_record` (`SELECT password_hash, ban`) and
+  `users.py` provides `get_auth_record` (`SELECT password_hash, ban`),
   `replace_password_hash`, which runs
   `UPDATE users SET password_hash = $1, version = version + 1 WHERE username = $2 AND password_hash = $3 RETURNING username`
-  only after a successful password check.
+  only after a successful password check, plus `get_balance`.
 - `mailer.py`: queued email delivery, templates loaded once, credentials from the
   environment.
 
@@ -202,9 +207,12 @@ client ──LOGI,user,pass──▶ gateway
 
 ### 4.2 Balance (`BALA`)
 
-1. Validate session in Redis.
+1. Validate session in Redis; missing/invalid token returns `NO,Not logged in`.
 2. Read `balance:{user}` from Redis (TTL 5 s) or `SELECT balance FROM users`.
 3. Every balance write invalidates the Redis key.
+4. `BALA` without a username returns the session user's balance; an explicit username
+   requests that account's public balance while still requiring a valid session.
+5. Unknown accounts return `NO,This account doesn't exist` and are not cached.
 
 ### 4.3 Reward (`PoolSync`)
 

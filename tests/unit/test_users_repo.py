@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from decimal import Decimal
 from typing import Any
 
 from duco_server.infra.db import Database
@@ -13,14 +14,14 @@ class FakeConnection:
 
     def __init__(self) -> None:
         self.row: dict[str, Any] | None = None
-        self.fetchval_result: str | None = None
+        self.fetchval_result: Any = None
         self.calls: list[tuple[str, str, tuple[Any, ...]]] = []
 
     async def fetchrow(self, query: str, *args: Any) -> dict[str, Any] | None:
         self.calls.append(("fetchrow", query, args))
         return self.row
 
-    async def fetchval(self, query: str, *args: Any) -> str | None:
+    async def fetchval(self, query: str, *args: Any) -> Any:
         self.calls.append(("fetchval", query, args))
         return self.fetchval_result
 
@@ -98,3 +99,17 @@ async def test_replace_password_hash_reports_lost_race() -> None:
 
     assert updated is False
     assert connection.fetchval_result is None
+
+
+async def test_get_balance_returns_numeric_or_none() -> None:
+    repository, connection, _ = _repository()
+    connection.fetchval_result = Decimal("12.5000000000")
+
+    assert await repository.get_balance("alice") == Decimal("12.5")
+    kind, query, args = connection.calls[0]
+    assert kind == "fetchval"
+    assert query == "SELECT balance FROM users WHERE username = $1"
+    assert args == ("alice",)
+
+    connection.fetchval_result = None
+    assert await repository.get_balance("missing") is None

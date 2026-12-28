@@ -6,6 +6,7 @@ from redis.asyncio import Redis as AsyncRedis
 
 SESSION_PREFIX: Final = "session:"
 RATE_LIMIT_PREFIX: Final = "rl:"
+BALANCE_PREFIX: Final = "balance:"
 MINER_PREFIX: Final = "miner:"
 JOB_PREFIX: Final = "job:"
 
@@ -21,6 +22,11 @@ def session_key(token: str) -> str:
 def rate_limit_key(scope: str, identifier: str) -> str:
     """Build the Redis key for a rate-limit bucket."""
     return f"{RATE_LIMIT_PREFIX}{scope}:{identifier}"
+
+
+def balance_key(username: str) -> str:
+    """Build the Redis key for a cached account balance."""
+    return f"{BALANCE_PREFIX}{username}"
 
 
 def miner_key(thread_id: str) -> str:
