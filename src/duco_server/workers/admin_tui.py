@@ -23,7 +23,7 @@ from textual.widgets import (
     TabPane,
 )
 
-from duco_server.config import get_settings
+from duco_server.config import get_admin_settings
 from duco_server.gateway.sessions import SessionStore
 from duco_server.infra.db import Database
 from duco_server.infra.redis import create_redis_client
@@ -280,7 +280,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 async def run_admin_tui(*, refresh_interval: float = DEFAULT_REFRESH_INTERVAL_SECONDS) -> None:
     """Connect to PostgreSQL/Redis and run the Textual application."""
-    settings = get_settings()
+    settings = get_admin_settings()
     database = await Database.connect(settings.database_url)
     try:
         redis = create_redis_client(settings.redis_url)

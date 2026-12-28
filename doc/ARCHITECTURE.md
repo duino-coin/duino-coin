@@ -266,6 +266,10 @@ leaving them unset disables the corresponding password-protected management comm
 otherwise, and Docker Compose refuses to start PostgreSQL when `POSTGRES_PASSWORD` is unset
 or empty. Invalid `PORTS` specs fail during settings validation.
 
+`AdminSettings`/`get_admin_settings` load only `DATABASE_URL` and `REDIS_URL` for the
+admin CLI and TUI, so local administration does not require gateway-only secrets such as
+`HMAC_SECRET`.
+
 `main.py` is the gateway process entrypoint (`python -m duco_server.main`):
 `GatewayApplication.create` connects PostgreSQL and Redis, builds the repository, session,
 rate-limit, cache and handlers graph once, and creates one `GatewayServer` per configured

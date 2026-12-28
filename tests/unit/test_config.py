@@ -5,14 +5,22 @@ from collections.abc import Iterator
 import pytest
 from pydantic import ValidationError
 
-from duco_server.config import Settings, get_settings, parse_ports
+from duco_server.config import (
+    AdminSettings,
+    Settings,
+    get_admin_settings,
+    get_settings,
+    parse_ports,
+)
 
 
 @pytest.fixture(autouse=True)
 def clear_settings_cache() -> Iterator[None]:
     get_settings.cache_clear()
+    get_admin_settings.cache_clear()
     yield
     get_settings.cache_clear()
+    get_admin_settings.cache_clear()
 
 
 def test_settings_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -31,6 +39,29 @@ def test_settings_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.smtp_host is None
     assert settings.google_client_id is None
     assert "super-secret" not in repr(settings)
+
+
+def test_admin_settings_only_require_database_and_redis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://duco:duco@localhost:5432/duco")
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+    monkeypatch.delenv("HMAC_SECRET", raising=False)
+    settings = AdminSettings(_env_file=None)
+    assert settings.database_url == "postgresql://duco:duco@localhost:5432/duco"
+    assert settings.redis_url == "redis://localhost:6379/0"
+
+    cached = get_admin_settings()
+    assert cached is get_admin_settings()
+
+
+def test_admin_settings_reject_database_url_without_password(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://duco@localhost:5432/duco")
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+    with pytest.raises(ValidationError, match="non-empty database password"):
+        AdminSettings(_env_file=None)
 
 
 def test_get_settings_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -108,3 +108,27 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Return the process-wide cached settings instance."""
     return Settings()  # type: ignore[call-arg]
+
+
+class AdminSettings(BaseSettings):
+    """Minimal validated settings for admin CLI/TUI tools."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    database_url: str
+    redis_url: str
+
+    @field_validator("database_url")
+    @classmethod
+    def _database_url_has_password(cls, value: str) -> str:
+        return validate_database_url_password(value)
+
+
+@lru_cache
+def get_admin_settings() -> AdminSettings:
+    """Return the process-wide cached admin settings instance."""
+    return AdminSettings()  # type: ignore[call-arg]

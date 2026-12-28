@@ -13,14 +13,24 @@ Architecture and improvements are documented in [doc/ARCHITECTURE.md](doc/ARCHIT
 
 ## Administration
 
-The admin CLI and Textual TUI use the same `DATABASE_URL` and `REDIS_URL` as the gateway:
+The admin CLI and Textual TUI use the same `DATABASE_URL` and `REDIS_URL` as the gateway
+(they do not require `HMAC_SECRET`). Put them in `.env` or export them:
 
 ```bash
+export DATABASE_URL="postgresql://duco:duco@localhost:5432/duco"
+export REDIS_URL="redis://localhost:6379/0"
+
 python -m duco_server.workers.admin balance alice
 python -m duco_server.workers.admin ban alice --reason "multi-account" --actor mod
 python -m duco_server.workers.admin unban alice --actor mod
 python -m duco_server.workers.admin pools
 python -m duco_server.workers.admin_tui --refresh-interval 5
+```
+
+Run the TUI tests without PostgreSQL/Redis using fakes:
+
+```bash
+uv run pytest tests/unit/test_admin_tui.py -q
 ```
 
 The TUI shows live account/balance/ban/session data and pool sync telemetry. Banning or

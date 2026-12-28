@@ -8,7 +8,7 @@ import logging
 from collections.abc import Callable, Sequence
 from decimal import Decimal
 
-from duco_server.config import get_settings
+from duco_server.config import get_admin_settings
 from duco_server.domain.accounts import InvalidUsernameError, validate_username
 from duco_server.infra.db import Database
 from duco_server.infra.repos.pools import PoolsRepository, PoolSummary
@@ -128,7 +128,7 @@ def _format_pool(pool: PoolSummary) -> str:
 
 
 async def _run_cli(args: argparse.Namespace) -> int:
-    settings = get_settings()
+    settings = get_admin_settings()
     database = await Database.connect(settings.database_url)
     try:
         return await execute_command(
