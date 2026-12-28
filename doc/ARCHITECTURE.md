@@ -100,11 +100,19 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
     the legacy numeric string. Reads `balance:{user}` (TTL 5 s) and on a miss loads
     `users.balance` from PostgreSQL and populates the cache. Malformed cache entries are
     deleted and reloaded; writes in other handlers must call `BalanceCache.invalidate`.
+  - `SEND`: `SendHandler` requires a valid session, validates amount precision/scale,
+    username and memo, and rejects self-transfers. It executes the atomic debit/credit in
+    `TransactionRepository.transfer`, returns `OK,Successfully transferred funds,<tx_hash>`,
+    and then invalidates `balance:{sender}` and `balance:{recipient}`. Cache invalidation
+    failures are logged but never fail a committed transfer (the 5 s TTL bounds staleness).
+    Legacy error responses (`NO,Incorrect amount`, `NO,Recipient doesn't exist`,
+    `NO,Sender doesn't exist`, `NO,You're sending funds to yourself`, `NO,Not logged in`)
+    are preserved.
   - `UEXI`, `GTXL` (paginated and limited).
   - `DISC`: authenticated admin only.
   - `PoolSync`, `PoolLogin`, `PoolLoginAdd`, `PoolLoginRemove`: HMAC/mTLS authentication,
     Pydantic payload validation, idempotent rewards.
-  - `JOB`, `SEND`, `REGI`, `CHGP`, `DISC`: keep protocol-compatible responses so existing
+  - `JOB`, `REGI`, `CHGP`, `DISC`: keep protocol-compatible responses so existing
     clients are not broken (`BAD,Update your miner`, `NO,Use the web wallet`,
     `NO,Incorrect password`); other unimplemented commands return
     `NO,Unsupported command` instead of silently dropping the connection.
@@ -132,7 +140,7 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 | Module | Responsibility |
 |---|---|
 | `accounts.py` | Users, verification, password hashing, bans, trustscore. New passwords use Argon2id; legacy bcrypt hashes remain verifiable and are transparently rehashed to Argon2id on successful login. Usernames follow `^[A-Za-z0-9_-]{1,64}$`; emails are trimmed/lowercased; new passwords are limited to 1024 bytes |
-| `transactions.py` | Rewards, transfers, balances, history, idempotency |
+| `transactions.py` | Rewards, transfers, balances, history, idempotency. Transfer validation requires a positive finite amount representable as `NUMERIC(30,10)` (at most 20 integer digits and 10 fractional digits after trimming trailing fractional zeros), a valid recipient distinct from the sender and a single-line memo of at most 256 characters; `-` maps to `None` for legacy clients |
 | `mining.py` | Share validation and block generation (when `JOB` is enabled) |
 | `pools.py` | Pool registration/sync, payload and signature validation |
 
@@ -150,6 +158,10 @@ Pure, testable logic with no network, Redis or SQL dependencies:
   `replace_password_hash`, which runs
   `UPDATE users SET password_hash = $1, version = version + 1 WHERE username = $2 AND password_hash = $3 RETURNING username`
   only after a successful password check, plus `get_balance`.
+  `transactions.py` provides `transfer`, which locks both accounts inside one transaction,
+  checks existence and funds, updates both balances with `version = version + 1`, and
+  inserts the signed transfer movement with a generated 20-byte hex `tx_hash`. The peer IP
+  is stored as `INET` when parseable and `NULL` otherwise.
 - `mailer.py`: queued email delivery, templates loaded once, credentials from the
   environment.
 
@@ -248,9 +260,25 @@ PoolSync (JSON + HMAC) ─▶ Pydantic validation
 
 ### 4.4 Transfer
 
-Single transaction with per-account locking (`SELECT ... FOR UPDATE`, accounts locked in
-username order to avoid deadlocks) or `UPDATE ... RETURNING`, atomic debit/credit,
-`transactions` insert and idempotency key.
+`SEND` runs in a single PostgreSQL transaction:
+
+1. Validate the authenticated session and transfer fields in the domain/handler.
+2. Lock both user rows in one query:
+   `SELECT username, balance FROM users WHERE username = ANY($1::text[]) ORDER BY username FOR UPDATE`.
+   Sorting usernames before locking prevents deadlocks between opposite-direction transfers.
+3. Return a typed failure if sender or recipient is missing or the sender balance is lower
+   than the amount; otherwise update both balances atomically and increment both `version`
+   values.
+4. Insert one `transactions` row (`username=sender`, negative `delta`, `kind='transfer'`,
+   `recipient`, `memo`, generated `tx_hash`, `ip_addr`) in the same transaction and return
+   the hash to the client.
+5. After commit, best-effort invalidate both Redis balance cache entries.
+
+The legacy `SEND` command has no client idempotency key; `idempotency_key` remains `NULL`
+for these movements, so a client retry after an ambiguous disconnect can create a second
+transfer. Idempotency keys are reserved for operations with a stable external identifier
+(such as pool rewards). The generated `tx_hash` is an immutable transaction reference and
+is not a blockchain hash.
 
 ### 4.5 Active miners
 
@@ -538,7 +566,7 @@ All infrastructure runs with Docker Compose:
 │       │   ├── protocol.py     # strict line parser
 │       │   ├── ratelimit.py    # Redis token bucket
 │       │   ├── sessions.py     # Redis sessions
-│       │   └── handlers/       # auth, balance, pool_sync, misc
+│       │   └── handlers/       # auth, balance, transfers, pool_sync, misc
 │       ├── domain/
 │       │   ├── accounts.py
 │       │   ├── transactions.py

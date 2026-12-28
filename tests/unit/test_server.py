@@ -19,7 +19,8 @@ from duco_server.gateway.handlers.balance import (
     BalanceStatus,
 )
 from duco_server.gateway.handlers.misc import MiscHandler
-from duco_server.gateway.protocol import BalanceCommand, LoginCommand
+from duco_server.gateway.handlers.transfers import SendResult, SendStatus
+from duco_server.gateway.protocol import BalanceCommand, LoginCommand, SendCommand
 from duco_server.gateway.server import (
     INTERNAL_ERROR_RESPONSE,
     PROTOCOL_ERROR_RESPONSE,
@@ -93,6 +94,33 @@ class FakeBalance:
             status=BalanceStatus.OK,
             response="12.5",
             balance=Decimal("12.5"),
+        )
+
+
+@dataclass
+class FakeSend:
+    """Transfer handler fake recording SEND command context."""
+
+    response: str = f"OK,Successfully transferred funds,{'ab' * 20}"
+    calls: list[tuple[SendCommand, str | None, str | None]] = field(default_factory=list)
+
+    async def handle_send(
+        self,
+        command: SendCommand,
+        *,
+        session_token: str | None,
+        ip_addr: str | None = None,
+    ) -> SendResult:
+        self.calls.append((command, session_token, ip_addr))
+        if session_token is None:
+            return SendResult(
+                status=SendStatus.NOT_LOGGED_IN,
+                response="NO,Not logged in",
+            )
+        return SendResult(
+            status=SendStatus.OK,
+            response=self.response,
+            tx_hash="ab" * 20,
         )
 
 
@@ -203,6 +231,7 @@ def _make_server(
     *,
     auth: FakeAuth | None = None,
     balance: FakeBalance | None = None,
+    send: FakeSend | None = None,
     limiter: FakeConnectionLimiter | None = None,
     idle_timeout: float = 1.0,
     command_timeout: float = 1.0,
@@ -210,10 +239,12 @@ def _make_server(
 ) -> tuple[GatewayServer, FakeAuth, FakeBalance, FakeConnectionLimiter]:
     auth_handler = auth or FakeAuth()
     balance_handler = balance or FakeBalance()
+    send_handler = send or FakeSend()
     connection_limiter = limiter or FakeConnectionLimiter()
     server = GatewayServer(
         auth=auth_handler,  # type: ignore[arg-type]
         balance=balance_handler,  # type: ignore[arg-type]
+        send=send_handler,  # type: ignore[arg-type]
         misc=MiscHandler(server_ver="2.0.0", motd="Welcome"),
         connection_limiter=connection_limiter,  # type: ignore[arg-type]
         host="127.0.0.1",
@@ -328,7 +359,6 @@ async def test_legacy_command_responses_and_unsupported_fallback() -> None:
             b"JOB,alice\n",
             b"REGI,alice,pass,alice@example.com\n",
             b"CHGP,old,new\n",
-            b"SEND,memo,bob,1\n",
             b"DISC,alice,pass\n",
             b"UEXI,alice\n",
         ]
@@ -342,9 +372,37 @@ async def test_legacy_command_responses_and_unsupported_fallback() -> None:
         UPDATE_MINER_RESPONSE,
         USE_WEB_WALLET_RESPONSE,
         USE_WEB_WALLET_RESPONSE,
-        USE_WEB_WALLET_RESPONSE,
         "NO,Incorrect password",
         UNSUPPORTED_COMMAND_RESPONSE,
+    ]
+
+
+async def test_send_command_is_dispatched_with_session_and_peer_ip() -> None:
+    send = FakeSend(response="OK,Successfully transferred funds,abc")
+    reader = FakeReader(
+        [
+            b"SEND,memo,bob,1\n",
+            b"LOGI,alice,good\n",
+            b"SEND,thanks,bob,12.5\n",
+        ]
+    )
+    writer = FakeWriter()
+    server, _, _, _ = _make_server(send=send)
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == [
+        "NO,Not logged in",
+        "OK",
+        "OK,Successfully transferred funds,abc",
+    ]
+    assert send.calls == [
+        (SendCommand(memo="memo", recipient="bob", amount=Decimal("1")), None, "127.0.0.1"),
+        (
+            SendCommand(memo="thanks", recipient="bob", amount=Decimal("12.5")),
+            "token-1",
+            "127.0.0.1",
+        ),
     ]
 
 

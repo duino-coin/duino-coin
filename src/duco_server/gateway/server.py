@@ -11,6 +11,7 @@ from typing import Final
 from duco_server.gateway.handlers.auth import AuthHandler
 from duco_server.gateway.handlers.balance import BalanceHandler
 from duco_server.gateway.handlers.misc import MiscHandler
+from duco_server.gateway.handlers.transfers import SendHandler
 from duco_server.gateway.protocol import (
     MAX_LINE_BYTES,
     BalanceCommand,
@@ -57,6 +58,7 @@ class GatewayServer:
         *,
         auth: AuthHandler,
         balance: BalanceHandler,
+        send: SendHandler,
         misc: MiscHandler,
         connection_limiter: ConnectionLimiter,
         host: str = DEFAULT_HOST,
@@ -72,6 +74,7 @@ class GatewayServer:
             raise ValueError("command timeout must be positive")
         self._auth = auth
         self._balance = balance
+        self._send = send
         self._misc = misc
         self._connection_limiter = connection_limiter
         self._host = host
@@ -218,6 +221,13 @@ class GatewayServer:
                 session_token=session_token,
             )
             return _DispatchResult(response=balance_result.response)
+        if isinstance(command, SendCommand):
+            send_result = await self._send.handle_send(
+                command,
+                session_token=session_token,
+                ip_addr=ip_addr,
+            )
+            return _DispatchResult(response=send_result.response)
         if isinstance(command, VerCommand):
             return _DispatchResult(response=self._misc.handle_ver())
         if isinstance(command, PingCommand):
@@ -226,7 +236,7 @@ class GatewayServer:
             return _DispatchResult(response=self._misc.handle_motd())
         if isinstance(command, JobCommand):
             return _DispatchResult(response=UPDATE_MINER_RESPONSE)
-        if isinstance(command, RegisterCommand | ChangePasswordCommand | SendCommand):
+        if isinstance(command, RegisterCommand | ChangePasswordCommand):
             return _DispatchResult(response=USE_WEB_WALLET_RESPONSE)
         if isinstance(command, DisconnectCommand):
             return _DispatchResult(response="NO,Incorrect password")

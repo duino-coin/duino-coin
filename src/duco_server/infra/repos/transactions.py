@@ -1,1 +1,98 @@
 """Transactions repository."""
+
+from dataclasses import dataclass
+from decimal import Decimal
+from enum import StrEnum
+from ipaddress import IPv4Address, IPv6Address
+from secrets import token_hex
+
+from duco_server.infra.db import Database
+
+TX_HASH_BYTES = 20
+IPAddress = IPv4Address | IPv6Address
+
+
+class TransferOutcomeStatus(StrEnum):
+    """Outcome category of an internal transfer transaction."""
+
+    COMPLETED = "completed"
+    SELF_TRANSFER = "self_transfer"
+    SENDER_NOT_FOUND = "sender_not_found"
+    RECIPIENT_NOT_FOUND = "recipient_not_found"
+    INSUFFICIENT_FUNDS = "insufficient_funds"
+
+
+@dataclass(frozen=True, slots=True)
+class TransferOutcome:
+    """Result of attempting an atomic transfer."""
+
+    status: TransferOutcomeStatus
+    tx_hash: str | None = None
+
+    def __bool__(self) -> bool:
+        return self.status is TransferOutcomeStatus.COMPLETED
+
+
+class TransactionRepository:
+    """Atomic balance movements and transaction history queries."""
+
+    def __init__(self, database: Database) -> None:
+        self._database = database
+
+    async def transfer(
+        self,
+        *,
+        sender: str,
+        recipient: str,
+        amount: Decimal,
+        memo: str,
+        ip_addr: IPAddress | None = None,
+    ) -> TransferOutcome:
+        """Atomically debit the sender, credit the recipient and record the transfer."""
+        if sender == recipient:
+            return TransferOutcome(status=TransferOutcomeStatus.SELF_TRANSFER)
+        if not amount.is_finite() or amount <= 0:
+            raise ValueError("transfer amount must be finite and positive")
+
+        usernames = sorted((sender, recipient))
+        tx_hash = token_hex(TX_HASH_BYTES)
+        async with self._database.transaction() as connection:
+            rows = await connection.fetch(
+                "SELECT username, balance FROM users "
+                "WHERE username = ANY($1::text[]) "
+                "ORDER BY username FOR UPDATE",
+                usernames,
+            )
+            balances = {str(row["username"]): Decimal(str(row["balance"])) for row in rows}
+            if sender not in balances:
+                return TransferOutcome(status=TransferOutcomeStatus.SENDER_NOT_FOUND)
+            if recipient not in balances:
+                return TransferOutcome(status=TransferOutcomeStatus.RECIPIENT_NOT_FOUND)
+            if balances[sender] < amount:
+                return TransferOutcome(status=TransferOutcomeStatus.INSUFFICIENT_FUNDS)
+
+            await connection.execute(
+                "UPDATE users "
+                "SET balance = CASE WHEN username = $1 THEN balance - $2 "
+                "ELSE balance + $2 END, "
+                "version = version + 1 "
+                "WHERE username IN ($1, $3)",
+                sender,
+                amount,
+                recipient,
+            )
+            await connection.execute(
+                "INSERT INTO transactions "
+                "(username, delta, kind, recipient, memo, tx_hash, ip_addr) "
+                "VALUES ($1, $2, 'transfer', $3, $4, $5, $6)",
+                sender,
+                -amount,
+                recipient,
+                memo,
+                tx_hash,
+                ip_addr,
+            )
+        return TransferOutcome(
+            status=TransferOutcomeStatus.COMPLETED,
+            tx_hash=tx_hash,
+        )

@@ -15,11 +15,13 @@ from duco_server.gateway.balance_cache import BalanceCache
 from duco_server.gateway.handlers.auth import AuthHandler
 from duco_server.gateway.handlers.balance import BalanceHandler
 from duco_server.gateway.handlers.misc import MiscHandler
+from duco_server.gateway.handlers.transfers import SendHandler
 from duco_server.gateway.ratelimit import ConnectionLimiter, RateLimiter
 from duco_server.gateway.server import GatewayServer
 from duco_server.gateway.sessions import SessionStore
 from duco_server.infra.db import Database
 from duco_server.infra.redis import create_redis_client
+from duco_server.infra.repos.transactions import TransactionRepository
 from duco_server.infra.repos.users import UserRepository
 
 logger = logging.getLogger(__name__)
@@ -45,6 +47,7 @@ class GatewayApplication:
 
         try:
             users = UserRepository(database)
+            transactions = TransactionRepository(database)
             sessions = SessionStore(redis)
             rate_limiter = RateLimiter(redis)
             connection_limiter = ConnectionLimiter(redis)
@@ -59,11 +62,17 @@ class GatewayApplication:
                 users=users,
                 cache=balance_cache,
             )
+            send = SendHandler(
+                sessions=sessions,
+                transactions=transactions,
+                balances=balance_cache,
+            )
             misc = MiscHandler(server_ver=settings.server_ver)
             servers = tuple(
                 GatewayServer(
                     auth=auth,
                     balance=balance,
+                    send=send,
                     misc=misc,
                     connection_limiter=connection_limiter,
                     port=port,
