@@ -15,7 +15,10 @@ from duco_server.gateway.handlers.pool_sync import (
     POOL_LOGIN_OK_RESPONSE,
     POOL_MANAGEMENT_DISABLED_RESPONSE,
     POOL_REMOVE_OK_RESPONSE,
+    POOL_SYNC_NO_POOL_RESPONSE,
+    POOL_SYNC_OK_RESPONSE,
     PoolHandler,
+    PoolLoginResult,
 )
 from duco_server.gateway.protocol import (
     PoolLoginAddCommand,
@@ -23,6 +26,9 @@ from duco_server.gateway.protocol import (
     PoolLoginCommand,
     PoolLoginPayload,
     PoolLoginRemoveCommand,
+    PoolSyncBlocks,
+    PoolSyncCommand,
+    PoolSyncPayload,
 )
 from duco_server.infra.repos.pools import PoolRegistrationOutcome
 
@@ -34,15 +40,37 @@ class FakePools:
     """Pools repository fake recording management calls."""
 
     login_result: bool = True
+    sync_result: bool = True
     add_outcome: PoolRegistrationOutcome = PoolRegistrationOutcome.CREATED
     remove_result: bool = True
     login_calls: list[dict[str, Any]] = field(default_factory=list)
+    sync_calls: list[dict[str, Any]] = field(default_factory=list)
     add_calls: list[dict[str, Any]] = field(default_factory=list)
     remove_calls: list[str] = field(default_factory=list)
 
     async def login_pool(self, *, identifier: str, host: str, port: int) -> bool:
         self.login_calls.append({"identifier": identifier, "host": host, "port": port})
         return self.login_result
+
+    async def record_sync(
+        self,
+        *,
+        identifier: str,
+        cpu: float,
+        ram: float,
+        connections: int,
+        block_increase: int,
+    ) -> bool:
+        self.sync_calls.append(
+            {
+                "identifier": identifier,
+                "cpu": cpu,
+                "ram": ram,
+                "connections": connections,
+                "block_increase": block_increase,
+            }
+        )
+        return self.sync_result
 
     async def add_pool(
         self,
@@ -121,18 +149,21 @@ def _add_command(
 async def test_pool_login_updates_existing_pool() -> None:
     handler, pools = _handler()
 
-    response = await handler.handle_login(_login_command(version=MIN_POOL_VERSION))
+    result = await handler.handle_login(_login_command(version=MIN_POOL_VERSION))
 
-    assert response == POOL_LOGIN_OK_RESPONSE
+    assert result == PoolLoginResult(
+        response=POOL_LOGIN_OK_RESPONSE,
+        identifier="pool-1",
+    )
     assert pools.login_calls == [{"identifier": "pool-1", "host": "127.0.0.1", "port": 2811}]
 
 
 async def test_pool_login_rejects_old_pool_version_without_lookup() -> None:
     handler, pools = _handler()
 
-    response = await handler.handle_login(_login_command(version=0.29))
+    result = await handler.handle_login(_login_command(version=0.29))
 
-    assert response == POOL_LOGIN_FAILED_RESPONSE
+    assert result == PoolLoginResult(response=POOL_LOGIN_FAILED_RESPONSE)
     assert pools.login_calls == []
 
 
@@ -140,7 +171,57 @@ async def test_pool_login_reports_unknown_identifier() -> None:
     pools = FakePools(login_result=False)
     handler, _ = _handler(pools=pools)
 
-    response = await handler.handle_login(_login_command(identifier="missing"))
+    result = await handler.handle_login(_login_command(identifier="missing"))
+
+    assert result == PoolLoginResult(response=POOL_IDENTIFIER_NOT_FOUND_RESPONSE)
+
+
+def _sync_command(*, block_increase: int = 3) -> PoolSyncCommand:
+    return PoolSyncCommand(
+        payload=PoolSyncPayload(
+            blocks=PoolSyncBlocks(blockIncrease=block_increase),
+            cpu=12.5,
+            ram=40.0,
+            connections=7,
+            post=False,
+        )
+    )
+
+
+async def test_pool_sync_requires_bound_pool_identifier() -> None:
+    handler, pools = _handler()
+
+    response = await handler.handle_sync(_sync_command(), pool_identifier=None)
+
+    assert response == POOL_SYNC_NO_POOL_RESPONSE
+    assert pools.sync_calls == []
+
+
+async def test_pool_sync_records_telemetry_and_blocks() -> None:
+    handler, pools = _handler()
+
+    response = await handler.handle_sync(
+        _sync_command(block_increase=4),
+        pool_identifier="pool-1",
+    )
+
+    assert response == POOL_SYNC_OK_RESPONSE
+    assert pools.sync_calls == [
+        {
+            "identifier": "pool-1",
+            "cpu": 12.5,
+            "ram": 40.0,
+            "connections": 7,
+            "block_increase": 4,
+        }
+    ]
+
+
+async def test_pool_sync_reports_removed_pool() -> None:
+    pools = FakePools(sync_result=False)
+    handler, _ = _handler(pools=pools)
+
+    response = await handler.handle_sync(_sync_command(), pool_identifier="pool-1")
 
     assert response == POOL_IDENTIFIER_NOT_FOUND_RESPONSE
 

@@ -6,7 +6,7 @@ import asyncio
 import logging
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, assert_never
 
 from duco_server.gateway.handlers.accounts import AccountHandler
 from duco_server.gateway.handlers.auth import AuthHandler
@@ -28,6 +28,7 @@ from duco_server.gateway.protocol import (
     PoolLoginAddCommand,
     PoolLoginCommand,
     PoolLoginRemoveCommand,
+    PoolSyncCommand,
     ProtocolError,
     RegisterCommand,
     SendCommand,
@@ -47,7 +48,6 @@ DEFAULT_COMMAND_TIMEOUT_SECONDS: Final = 10.0
 PROTOCOL_ERROR_RESPONSE: Final = "NO,Invalid request"
 INTERNAL_ERROR_RESPONSE: Final = "NO,Internal server error"
 TOO_MANY_CONNECTIONS_RESPONSE: Final = "NO,Too many connections"
-UNSUPPORTED_COMMAND_RESPONSE: Final = "NO,Unsupported command"
 UPDATE_MINER_RESPONSE: Final = "BAD,Update your miner"
 
 
@@ -55,6 +55,7 @@ UPDATE_MINER_RESPONSE: Final = "BAD,Update your miner"
 class _DispatchResult:
     response: str
     new_session_token: str | None = None
+    new_pool_identifier: str | None = None
 
 
 class GatewayServer:
@@ -162,6 +163,7 @@ class GatewayServer:
 
         self._writers.add(writer)
         session_token: str | None = None
+        pool_identifier: str | None = None
         try:
             while True:
                 try:
@@ -188,7 +190,12 @@ class GatewayServer:
 
                 try:
                     dispatched = await asyncio.wait_for(
-                        self._dispatch(command, session_token=session_token, ip_addr=peer_ip),
+                        self._dispatch(
+                            command,
+                            session_token=session_token,
+                            pool_identifier=pool_identifier,
+                            ip_addr=peer_ip,
+                        ),
                         timeout=self._command_timeout,
                     )
                 except TimeoutError:
@@ -204,6 +211,8 @@ class GatewayServer:
                     if session_token is not None and session_token != dispatched.new_session_token:
                         await self._revoke_session(session_token)
                     session_token = dispatched.new_session_token
+                if dispatched.new_pool_identifier is not None:
+                    pool_identifier = dispatched.new_pool_identifier
 
                 if not await self._safe_write(writer, dispatched.response):
                     break
@@ -220,6 +229,7 @@ class GatewayServer:
         command: Command,
         *,
         session_token: str | None,
+        pool_identifier: str | None,
         ip_addr: str,
     ) -> _DispatchResult:
         if isinstance(command, LoginCommand):
@@ -255,7 +265,18 @@ class GatewayServer:
         if isinstance(command, TransactionsCommand):
             return _DispatchResult(response=await self._history.handle_transactions(command))
         if isinstance(command, PoolLoginCommand):
-            return _DispatchResult(response=await self._pools.handle_login(command))
+            login_result = await self._pools.handle_login(command)
+            return _DispatchResult(
+                response=login_result.response,
+                new_pool_identifier=login_result.identifier,
+            )
+        if isinstance(command, PoolSyncCommand):
+            return _DispatchResult(
+                response=await self._pools.handle_sync(
+                    command,
+                    pool_identifier=pool_identifier,
+                )
+            )
         if isinstance(command, PoolLoginAddCommand):
             return _DispatchResult(response=await self._pools.handle_add(command))
         if isinstance(command, PoolLoginRemoveCommand):
@@ -274,7 +295,7 @@ class GatewayServer:
                 ip_addr=ip_addr,
             )
             return _DispatchResult(response=disconnect_result.response)
-        return _DispatchResult(response=UNSUPPORTED_COMMAND_RESPONSE)
+        assert_never(command)
 
     async def _revoke_session(self, token: str) -> None:
         try:

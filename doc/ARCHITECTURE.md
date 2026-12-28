@@ -79,9 +79,11 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
   per command, and graceful listener/client shutdown. Each accepted socket requires a
   slot from `ConnectionLimiter` (released on disconnect). The handler tracks the
   connection's session token: successful `LOGI` updates it, re-login revokes the previous
-  token, and connection close revokes the current token. Internal errors and timeouts
-  return a generic `NO,Internal server error` while details stay in logs. Native TLS
-  remains optional at the gateway when not terminated by Caddy.
+  token, and connection close revokes the current token. It also tracks the pool
+  identifier bound by a successful `PoolLogin` so `PoolSync` applies to that pool without
+  trusting a client-supplied identifier. Internal errors and timeouts return a generic
+  `NO,Internal server error` while details stay in logs. Native TLS remains optional at
+  the gateway when not terminated by Caddy.
 - Strict line parser (`protocol.py`): UTF-8 only, maximum 2048 bytes, maximum 8 fields,
   control characters rejected, typed command dataclasses and `ProtocolErrorCode` errors.
   Structured `Pool*` payloads are JSON validated with frozen Pydantic models that forbid
@@ -151,10 +153,16 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
     return `NO,Pool management disabled`. Add inserts a pool and returns `LoginOK` or
     `NO,Identifier already exists`; remove deletes it and returns `DeletedOK` or
     `NO,Identifier not found`. Wrong secrets return `NO,Password Incorrect`.
-  - `PoolSync`: not implemented yet; returns `NO,Unsupported command`.
+  - `PoolSync`: requires a pool identifier bound to the connection by a successful
+    `PoolLogin` (otherwise `No PoolID provided`). `PoolsRepository.record_sync` updates
+    the pool's `cpu`, `ram`, `connections` and `lastsync` and, when
+    `blocks.blockIncrease > 0`, increments `chain_state.blocks` in the same PostgreSQL
+    transaction; success returns `SyncOK`. Pool reward/worker settlement from the
+    legacy pool JSON endpoints (and the `post` flag) is not implemented yet and remains
+    a separate slice.
   - `JOB`: keeps the protocol-compatible `BAD,Update your miner` response so legacy
-    miners are redirected to current software; other unimplemented commands return
-    `NO,Unsupported command` instead of silently dropping the connection.
+    miners are redirected to current software. Unknown command names and malformed lines
+    return the generic protocol error and never silently drop the connection.
 - The gateway never touches storage directly; it calls the domain/repositories.
 - `sessions.py`: random token (`secrets.token_urlsafe(32)`), 24 h default TTL, stored in
   Redis (`session:{token}`) with `SET NX EX`, plus a `session:user:{username}` set
@@ -210,9 +218,10 @@ Pure, testable logic with no network, Redis or SQL dependencies:
   (`ts, username, delta, recipient, memo, tx_hash`) ordered by `id DESC`.
   `pools.py` provides `add_pool` (`INSERT ... ON CONFLICT (identifier) DO NOTHING
   RETURNING identifier`), `login_pool` (updates host/IP/port, marks the pool online and
-  clears connections) and `remove_pool` (`DELETE ... RETURNING identifier`). Pool hosts
-  are stored verbatim in `pools.host`; `pools.ip` is populated only when the host parses
-  as an IP address.
+  clears connections), `record_sync` (updates CPU/RAM/connections/lastsync and increments
+  `chain_state.blocks` in one transaction) and `remove_pool`
+  (`DELETE ... RETURNING identifier`). Pool hosts are stored verbatim in `pools.host`;
+  `pools.ip` is populated only when the host parses as an IP address.
 - `mailer.py`: queued email delivery, templates loaded once, credentials from the
   environment.
 
@@ -298,20 +307,28 @@ client ──LOGI,user,pass──▶ gateway
    requests that account's public balance while still requiring a valid session.
 5. Unknown accounts return `NO,This account doesn't exist` and are not cached.
 
-### 4.3 Reward (`PoolSync`)
+### 4.3 Pool sync (`PoolSync`)
 
 ```
-PoolSync (JSON + HMAC) ─▶ Pydantic validation
-  per user: BEGIN
-    INSERT INTO transactions(..., idempotency_key)
-      ON CONFLICT (idempotency_key) DO NOTHING
-    UPDATE users SET balance = balance + $1, version = version + 1
-      WHERE username = $2 RETURNING balance
+PoolLogin ─▶ bind pool identifier to connection
+PoolSync (JSON) ─▶ Pydantic validation
+  BEGIN
+    UPDATE pools SET cpu, ram, connections, lastsync = now()
+      WHERE identifier = bound_pool_id RETURNING identifier
+    UPDATE chain_state SET blocks = blocks + blockIncrease
   COMMIT
+  SyncOK
 ```
 
-- Retries with the same `idempotency_key` never double-credit.
-- `idempotency_key` format: `pool_id:batch_id:entry_id`.
+- `PoolSync` without a successful `PoolLogin` on the same connection returns
+  `No PoolID provided`; a pool removed during the session returns
+  `NO,Identifier not found`.
+- Pool telemetry and the block counter change atomically; a missing pool rolls back
+  without incrementing blocks.
+- Reward/worker settlement is still planned: the legacy pool JSON endpoints
+  (`rewards_*.json`, `workers_*.json`, `post` flag) are not fetched in this slice.
+  When implemented, retries with the same `idempotency_key` must never double-credit;
+  `idempotency_key` format: `pool_id:batch_id:entry_id`.
 
 ### 4.4 Transfer
 

@@ -1,5 +1,7 @@
 """Tests for the pools repository."""
 
+from __future__ import annotations
+
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from ipaddress import IPv4Address, IPv6Address
@@ -11,16 +13,41 @@ from duco_server.infra.db import Database
 from duco_server.infra.repos.pools import PoolRegistrationOutcome, PoolsRepository
 
 
+class FakeTransaction:
+    """Async context manager tracking transaction lifecycle."""
+
+    def __init__(self) -> None:
+        self.entered = False
+
+    async def __aenter__(self) -> FakeTransaction:
+        self.entered = True
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        del exc_type, exc, traceback
+
+
 class FakeConnection:
     """Fake asyncpg connection for pool repository tests."""
 
     def __init__(self) -> None:
         self.fetchval_result: Any = None
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
+        self.execute_calls: list[tuple[str, tuple[Any, ...]]] = []
+        self.transactions: list[FakeTransaction] = []
+
+    def transaction(self) -> FakeTransaction:
+        transaction = FakeTransaction()
+        self.transactions.append(transaction)
+        return transaction
 
     async def fetchval(self, query: str, *args: Any) -> Any:
         self.calls.append((query, args))
         return self.fetchval_result
+
+    async def execute(self, query: str, *args: Any) -> str:
+        self.execute_calls.append((query, args))
+        return "OK"
 
 
 class FakePool:
@@ -124,6 +151,69 @@ async def test_login_pool_reports_unknown_identifier() -> None:
         )
         is False
     )
+
+
+async def test_record_sync_updates_pool_and_adds_blocks_atomically() -> None:
+    repository, connection, pool = _repository()
+    connection.fetchval_result = "pool-1"
+
+    updated = await repository.record_sync(
+        identifier="pool-1",
+        cpu=12.5,
+        ram=40.0,
+        connections=7,
+        block_increase=4,
+    )
+
+    assert updated is True
+    assert pool.acquire_count == 1
+    assert len(connection.transactions) == 1
+    assert connection.transactions[0].entered is True
+    query, args = connection.calls[0]
+    assert query == (
+        "UPDATE pools "
+        "SET cpu = $2, ram = $3, connections = $4, lastsync = now() "
+        "WHERE identifier = $1 "
+        "RETURNING identifier"
+    )
+    assert args == ("pool-1", 12.5, 40.0, 7)
+    assert connection.execute_calls == [
+        (
+            "UPDATE chain_state SET blocks = blocks + $1 WHERE one_row",
+            (4,),
+        )
+    ]
+
+
+async def test_record_sync_skips_chain_update_when_block_increase_is_zero() -> None:
+    repository, connection, _ = _repository()
+    connection.fetchval_result = "pool-1"
+
+    updated = await repository.record_sync(
+        identifier="pool-1",
+        cpu=1.0,
+        ram=2.0,
+        connections=0,
+        block_increase=0,
+    )
+
+    assert updated is True
+    assert connection.execute_calls == []
+
+
+async def test_record_sync_skips_blocks_for_unknown_pool() -> None:
+    repository, connection, _ = _repository()
+
+    updated = await repository.record_sync(
+        identifier="missing",
+        cpu=1.0,
+        ram=2.0,
+        connections=0,
+        block_increase=9,
+    )
+
+    assert updated is False
+    assert connection.execute_calls == []
 
 
 async def test_remove_pool_deletes_and_reports_existence() -> None:

@@ -28,6 +28,7 @@ from duco_server.gateway.handlers.balance import (
     BalanceStatus,
 )
 from duco_server.gateway.handlers.misc import MiscHandler
+from duco_server.gateway.handlers.pool_sync import PoolLoginResult
 from duco_server.gateway.handlers.transfers import SendResult, SendStatus
 from duco_server.gateway.protocol import (
     BalanceCommand,
@@ -39,6 +40,9 @@ from duco_server.gateway.protocol import (
     PoolLoginCommand,
     PoolLoginPayload,
     PoolLoginRemoveCommand,
+    PoolSyncBlocks,
+    PoolSyncCommand,
+    PoolSyncPayload,
     RegisterCommand,
     SendCommand,
     TransactionsCommand,
@@ -48,7 +52,6 @@ from duco_server.gateway.server import (
     INTERNAL_ERROR_RESPONSE,
     PROTOCOL_ERROR_RESPONSE,
     TOO_MANY_CONNECTIONS_RESPONSE,
-    UNSUPPORTED_COMMAND_RESPONSE,
     UPDATE_MINER_RESPONSE,
     GatewayServer,
 )
@@ -222,18 +225,32 @@ class FakeHistory:
 
 @dataclass
 class FakePools:
-    """Pool handler fake recording login and management calls."""
+    """Pool handler fake recording login, sync and management calls."""
 
     login_response: str = "LoginOK"
+    sync_response: str = "SyncOK"
     add_response: str = "LoginOK"
     remove_response: str = "DeletedOK"
     login_calls: list[PoolLoginCommand] = field(default_factory=list)
+    sync_calls: list[tuple[PoolSyncCommand, str | None]] = field(default_factory=list)
     add_calls: list[PoolLoginAddCommand] = field(default_factory=list)
     remove_calls: list[PoolLoginRemoveCommand] = field(default_factory=list)
 
-    async def handle_login(self, command: PoolLoginCommand) -> str:
+    async def handle_login(self, command: PoolLoginCommand) -> PoolLoginResult:
         self.login_calls.append(command)
-        return self.login_response
+        identifier = command.payload.identifier if self.login_response == "LoginOK" else None
+        return PoolLoginResult(response=self.login_response, identifier=identifier)
+
+    async def handle_sync(
+        self,
+        command: PoolSyncCommand,
+        *,
+        pool_identifier: str | None,
+    ) -> str:
+        self.sync_calls.append((command, pool_identifier))
+        if pool_identifier is None:
+            return "No PoolID provided"
+        return self.sync_response
 
     async def handle_add(self, command: PoolLoginAddCommand) -> str:
         self.add_calls.append(command)
@@ -482,13 +499,12 @@ async def test_failed_login_does_not_create_or_revoke_session() -> None:
     assert balance.calls == [(BalanceCommand(), None)]
 
 
-async def test_legacy_command_responses_and_unsupported_fallback() -> None:
+async def test_legacy_command_responses_and_protocol_fallback() -> None:
     reader = FakeReader(
         [
             b"JOB,alice\n",
             b"DISC,alice,pass\n",
-            b'PoolSync,{"blocks":{"blockIncrease":1},"cpu":1,"ram":1,'
-            b'"connections":1,"post":false}\n',
+            b"Unknown,value\n",
         ]
     )
     writer = FakeWriter()
@@ -499,7 +515,40 @@ async def test_legacy_command_responses_and_unsupported_fallback() -> None:
     assert writer.responses() == [
         UPDATE_MINER_RESPONSE,
         "NO,Incorrect password",
-        UNSUPPORTED_COMMAND_RESPONSE,
+        PROTOCOL_ERROR_RESPONSE,
+    ]
+
+
+async def test_pool_sync_uses_pool_identifier_bound_by_connection_login() -> None:
+    pools = FakePools()
+    reader = FakeReader(
+        [
+            b'PoolSync,{"blocks":{"blockIncrease":2},"cpu":1,"ram":2,'
+            b'"connections":3,"post":false}\n',
+            b'PoolLogin,{"host":"127.0.0.1","port":2811,'
+            b'"identifier":"pool-1","name":"Pool One","version":4}\n',
+            b'PoolSync,{"blocks":{"blockIncrease":2},"cpu":1,"ram":2,'
+            b'"connections":3,"post":false}\n',
+        ]
+    )
+    writer = FakeWriter()
+    server, _, _, _ = _make_server(pools=pools)
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == ["No PoolID provided", "LoginOK", "SyncOK"]
+    sync_command = PoolSyncCommand(
+        payload=PoolSyncPayload(
+            blocks=PoolSyncBlocks(blockIncrease=2),
+            cpu=1.0,
+            ram=2.0,
+            connections=3,
+            post=False,
+        )
+    )
+    assert pools.sync_calls == [
+        (sync_command, None),
+        (sync_command, "pool-1"),
     ]
 
 

@@ -61,6 +61,36 @@ class PoolsRepository:
             )
         return updated is not None
 
+    async def record_sync(
+        self,
+        *,
+        identifier: str,
+        cpu: float,
+        ram: float,
+        connections: int,
+        block_increase: int,
+    ) -> bool:
+        """Update pool telemetry and add reported blocks in one transaction."""
+        async with self._database.transaction() as connection:
+            updated = await connection.fetchval(
+                "UPDATE pools "
+                "SET cpu = $2, ram = $3, connections = $4, lastsync = now() "
+                "WHERE identifier = $1 "
+                "RETURNING identifier",
+                identifier,
+                cpu,
+                ram,
+                connections,
+            )
+            if updated is None:
+                return False
+            if block_increase > 0:
+                await connection.execute(
+                    "UPDATE chain_state SET blocks = blocks + $1 WHERE one_row",
+                    block_increase,
+                )
+        return True
+
     async def remove_pool(self, identifier: str) -> bool:
         """Delete a pool identifier, returning whether it existed."""
         async with self._database.acquire() as connection:

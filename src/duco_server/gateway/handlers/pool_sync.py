@@ -1,6 +1,7 @@
-"""Pool management handlers: PoolLogin, PoolLoginAdd and PoolLoginRemove."""
+"""Pool handlers: PoolLogin, PoolLoginAdd, PoolLoginRemove and PoolSync."""
 
 import hmac
+from dataclasses import dataclass
 from typing import Final
 
 from pydantic import SecretStr
@@ -9,6 +10,7 @@ from duco_server.gateway.protocol import (
     PoolLoginAddCommand,
     PoolLoginCommand,
     PoolLoginRemoveCommand,
+    PoolSyncCommand,
 )
 from duco_server.infra.repos.pools import PoolRegistrationOutcome, PoolsRepository
 
@@ -18,12 +20,22 @@ POOL_LOGIN_FAILED_RESPONSE: Final = "LoginFailed"
 POOL_IDENTIFIER_NOT_FOUND_RESPONSE: Final = "NO,Identifier not found"
 POOL_IDENTIFIER_EXISTS_RESPONSE: Final = "NO,Identifier already exists"
 POOL_REMOVE_OK_RESPONSE: Final = "DeletedOK"
+POOL_SYNC_OK_RESPONSE: Final = "SyncOK"
+POOL_SYNC_NO_POOL_RESPONSE: Final = "No PoolID provided"
 POOL_AUTH_FAILED_RESPONSE: Final = "NO,Password Incorrect"
 POOL_MANAGEMENT_DISABLED_RESPONSE: Final = "NO,Pool management disabled"
 
 
+@dataclass(frozen=True, slots=True)
+class PoolLoginResult:
+    """Protocol response and bound pool identifier for a PoolLogin request."""
+
+    response: str
+    identifier: str | None = None
+
+
 class PoolHandler:
-    """Handle pool login and password-protected pool list management."""
+    """Handle pool login, sync and password-protected pool list management."""
 
     def __init__(
         self,
@@ -34,18 +46,42 @@ class PoolHandler:
         self._pools = pools
         self._pool_password = pool_password
 
-    async def handle_login(self, command: PoolLoginCommand) -> str:
+    async def handle_login(self, command: PoolLoginCommand) -> PoolLoginResult:
         """Mark a registered pool online when its protocol version is supported."""
         if command.payload.version < MIN_POOL_VERSION:
-            return POOL_LOGIN_FAILED_RESPONSE
+            return PoolLoginResult(response=POOL_LOGIN_FAILED_RESPONSE)
         updated = await self._pools.login_pool(
             identifier=command.payload.identifier,
             host=command.payload.host,
             port=command.payload.port,
         )
         if not updated:
+            return PoolLoginResult(response=POOL_IDENTIFIER_NOT_FOUND_RESPONSE)
+        return PoolLoginResult(
+            response=POOL_LOGIN_OK_RESPONSE,
+            identifier=command.payload.identifier,
+        )
+
+    async def handle_sync(
+        self,
+        command: PoolSyncCommand,
+        *,
+        pool_identifier: str | None,
+    ) -> str:
+        """Record pool telemetry and block increase for the connection's pool."""
+        if pool_identifier is None:
+            return POOL_SYNC_NO_POOL_RESPONSE
+        payload = command.payload
+        updated = await self._pools.record_sync(
+            identifier=pool_identifier,
+            cpu=payload.cpu,
+            ram=payload.ram,
+            connections=payload.connections,
+            block_increase=payload.blocks.block_increase,
+        )
+        if not updated:
             return POOL_IDENTIFIER_NOT_FOUND_RESPONSE
-        return POOL_LOGIN_OK_RESPONSE
+        return POOL_SYNC_OK_RESPONSE
 
     async def handle_add(self, command: PoolLoginAddCommand) -> str:
         """Register a new pool after verifying the shared management secret."""
