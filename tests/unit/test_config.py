@@ -46,3 +46,21 @@ def test_missing_required_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HMAC_SECRET", raising=False)
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
+
+
+@pytest.mark.parametrize(
+    "database_url",
+    [
+        "postgresql://duco@localhost:5432/duco",
+        "postgresql://duco:@localhost:5432/duco",
+    ],
+)
+def test_database_url_without_password_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+    database_url: str,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+    monkeypatch.setenv("HMAC_SECRET", "super-secret")
+    with pytest.raises(ValidationError, match="non-empty database password"):
+        Settings(_env_file=None)

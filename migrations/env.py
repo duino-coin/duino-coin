@@ -9,6 +9,8 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
+from duco_server.config import validate_database_url_password
+
 config = context.config
 
 if config.config_file_name is not None:
@@ -22,6 +24,10 @@ def _database_url() -> str:
     url = os.environ.get("DATABASE_URL")
     if not url:
         raise RuntimeError("DATABASE_URL must be set to run migrations")
+    try:
+        validate_database_url_password(url)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
     if url.startswith("postgres://"):
         return "postgresql+asyncpg://" + url.removeprefix("postgres://")
     if url.startswith("postgresql://"):

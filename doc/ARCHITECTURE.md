@@ -146,6 +146,9 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 | `LOG_LEVEL` | Log level |
 
 No secret has a default value; `.env` is local only, ignored by git and `600` permissions.
+`DATABASE_URL` must contain a non-empty password: settings loading and migrations fail fast
+otherwise, and Docker Compose refuses to start PostgreSQL when `POSTGRES_PASSWORD` is unset
+or empty.
 
 ---
 

@@ -1,9 +1,18 @@
 """Application configuration loaded from the environment with pydantic-settings."""
 
 from functools import lru_cache
+from urllib.parse import urlsplit
 
-from pydantic import SecretStr
+from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def validate_database_url_password(url: str) -> str:
+    """Require a database URL to contain a non-empty password."""
+    password = urlsplit(url).password
+    if not password:
+        raise ValueError("DATABASE_URL must include a non-empty database password")
+    return url
 
 
 class Settings(BaseSettings):
@@ -29,6 +38,11 @@ class Settings(BaseSettings):
     duco_email_pass: SecretStr | None = None
     google_client_id: str | None = None
     google_client_secret: SecretStr | None = None
+
+    @field_validator("database_url")
+    @classmethod
+    def _database_url_has_password(cls, value: str) -> str:
+        return validate_database_url_password(value)
 
 
 @lru_cache

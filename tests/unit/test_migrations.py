@@ -32,3 +32,21 @@ def test_initial_migration_emits_sql(
     ):
         assert f"CREATE TABLE {table}" in sql
     assert "INSERT INTO chain_state" in sql
+
+
+@pytest.mark.parametrize(
+    "database_url",
+    [
+        "postgresql://duco@localhost:5432/duco",
+        "postgresql://duco:@localhost:5432/duco",
+    ],
+)
+def test_migrations_reject_database_url_without_password(
+    monkeypatch: pytest.MonkeyPatch,
+    database_url: str,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    root = Path(__file__).resolve().parents[2]
+    config = Config(str(root / "alembic.ini"))
+    with pytest.raises(RuntimeError, match="non-empty database password"):
+        command.upgrade(config, "head", sql=True)
