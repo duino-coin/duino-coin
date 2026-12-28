@@ -12,6 +12,7 @@ from redis.asyncio import Redis as AsyncRedis
 
 from duco_server.config import Settings, get_settings, parse_ports
 from duco_server.gateway.balance_cache import BalanceCache
+from duco_server.gateway.handlers.accounts import AccountHandler
 from duco_server.gateway.handlers.auth import AuthHandler
 from duco_server.gateway.handlers.balance import BalanceHandler
 from duco_server.gateway.handlers.history import HistoryHandler
@@ -58,6 +59,11 @@ class GatewayApplication:
                 sessions=sessions,
                 rate_limiter=rate_limiter,
             )
+            accounts = AccountHandler(
+                users=users,
+                sessions=sessions,
+                rate_limiter=rate_limiter,
+            )
             balance = BalanceHandler(
                 sessions=sessions,
                 users=users,
@@ -76,6 +82,7 @@ class GatewayApplication:
             servers = tuple(
                 GatewayServer(
                     auth=auth,
+                    accounts=accounts,
                     balance=balance,
                     send=send,
                     history=history,

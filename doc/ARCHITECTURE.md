@@ -116,13 +116,33 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
     `dd/mm/YYYY` `Date` and `HH:MM:SS` `Time`, sanitizes memo characters and returns the
     legacy Python-dict string keyed `"0"`, `"1"`, ... newest first. It requires no session,
     matching legacy behavior; unknown users return `{}`.
+  - `REGI`: `AccountHandler` rate-limits registration attempts per IP, validates the
+    username, password and normalized email, hashes the password with Argon2id in the
+    threadpool and inserts the account through `UserRepository.create_user`. Duplicate
+    usernames/emails are classified from PostgreSQL and mapped to the legacy responses
+    (`NO,This username is already registered`,
+    `NO,This e-mail address was already used`); success returns `OK`. No confirmation
+    email is sent before the insert: the account is created immediately, unlike the
+    disabled legacy email-verification path.
+  - `CHGP`: `AccountHandler` requires a valid Redis session, consumes the per-user rate
+    limit, verifies the old password in the threadpool, validates the new password and
+    hashes it with Argon2id. The replacement is persisted with the conditional
+    `replace_password_hash` update (`expected_password_hash` set to the verified hash),
+    returning `OK,Your password has been changed`. Wrong old passwords return
+    `NO,Your old password doesn't match!`; missing sessions return `NO,Not logged in`.
+    If the conditional update loses a race, the handler reloads the credential and
+    retries up to three times: a concurrent bcrypt-to-Argon2 migration with the same
+    password still succeeds, while a concurrent password change makes the old password
+    fail verification and returns the legacy mismatch response. After three lost races
+    it returns mismatch without modifying the stored hash. Banned accounts are rejected
+    after verification, and invalid new passwords return `NO,Invalid password`.
   - `DISC`: authenticated admin only.
   - `PoolSync`, `PoolLogin`, `PoolLoginAdd`, `PoolLoginRemove`: HMAC/mTLS authentication,
     Pydantic payload validation, idempotent rewards.
-  - `JOB`, `REGI`, `CHGP`, `DISC`: keep protocol-compatible responses so existing
-    clients are not broken (`BAD,Update your miner`, `NO,Use the web wallet`,
-    `NO,Incorrect password`); other unimplemented commands return
-    `NO,Unsupported command` instead of silently dropping the connection.
+  - `JOB`, `DISC`: keep protocol-compatible responses so existing clients are not
+    broken (`BAD,Update your miner`, `NO,Incorrect password`); other unimplemented
+    commands return `NO,Unsupported command` instead of silently dropping the
+    connection.
 - The gateway never touches storage directly; it calls the domain/repositories.
 - `sessions.py`: random token (`secrets.token_urlsafe(32)`), 24 h default TTL, stored in
   Redis (`session:{token}`) with `SET NX EX`; collisions are retried up to 3 times.
@@ -146,7 +166,7 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 
 | Module | Responsibility |
 |---|---|
-| `accounts.py` | Users, verification, password hashing, bans, trustscore. New passwords use Argon2id; legacy bcrypt hashes remain verifiable and are transparently rehashed to Argon2id on successful login. Usernames follow `^[A-Za-z0-9_-]{1,64}$`; emails are trimmed/lowercased; new passwords are limited to 1024 bytes |
+| `accounts.py` | Users, verification, password hashing, bans, trustscore. New passwords use Argon2id for both registration and password changes; legacy bcrypt hashes remain verifiable and are transparently rehashed to Argon2id on successful login. Usernames follow `^[A-Za-z0-9_-]{1,64}$`; emails are trimmed/lowercased; new passwords are limited to 1024 bytes |
 | `transactions.py` | Rewards, transfers, balances, history, idempotency. Transfer validation requires a positive finite amount representable as `NUMERIC(30,10)` (at most 20 integer digits and 10 fractional digits after trimming trailing fractional zeros), a valid recipient distinct from the sender and a single-line memo of at most 256 characters; `-` maps to `None` for legacy clients |
 | `mining.py` | Share validation and block generation (when `JOB` is enabled) |
 | `pools.py` | Pool registration/sync, payload and signature validation |
@@ -162,7 +182,9 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 - `repos/`: SQL always parameterized (`$1`, `$2`...), no concatenation, no `SELECT *`;
   one module per aggregate (`users`, `transactions`, `blocks`, `pools`, `alts`, `prices`).
   `users.py` provides `get_auth_record` (`SELECT password_hash, ban`),
-  `replace_password_hash`, which runs
+  `create_user`, which runs a parameterized
+  `INSERT ... ON CONFLICT DO NOTHING RETURNING username` and classifies conflicting
+  usernames/emails into `CreateUserOutcome`, `replace_password_hash`, which runs
   `UPDATE users SET password_hash = $1, version = version + 1 WHERE username = $2 AND password_hash = $3 RETURNING username`
   only after a successful password check, plus `get_balance` and `user_exists`.
   `transactions.py` provides `transfer`, which locks both accounts inside one transaction,
@@ -289,14 +311,59 @@ transfer. Idempotency keys are reserved for operations with a stable external id
 (such as pool rewards). The generated `tx_hash` is an immutable transaction reference and
 is not a blockchain hash.
 
-### 4.5 Active miners
+### 4.5 Registration (`REGI`)
+
+```
+client ──REGI,user,pass,email──▶ gateway
+  gateway ──rate-limit(ip) Redis──▶ allow?
+  gateway ──validate username/password/email (domain)──▶ ok?
+  gateway ──Argon2id hash in threadpool──▶ insert users row──▶ PostgreSQL
+  gateway ──OK or legacy duplicate/invalid response──▶ client
+```
+
+1. Registration is rate-limited per IP before any hashing or database work.
+2. `validate_username`, `validate_new_password` and `normalize_email` enforce the
+   database constraints; the email is trimmed and lowercased before insertion.
+3. `UserRepository.create_user` inserts username, Argon2id hash and email in one
+   statement with `ON CONFLICT DO NOTHING`. If no row is inserted, a follow-up query
+   distinguishes a taken username from a taken email and returns the corresponding
+   legacy error. The account starts with the schema default balance `0`.
+4. This implementation creates the account immediately and returns `OK`; the legacy
+   pre-registration confirmation email is intentionally not sent.
+
+### 4.6 Password change (`CHGP`)
+
+```
+client ──CHGP,old,new (session)──▶ gateway
+  gateway ──resolve session token──▶ Redis
+  gateway ──rate-limit(user) Redis──▶ allow?
+  gateway ──SELECT password_hash,ban FROM users──▶ PostgreSQL
+  gateway ──verify old password in threadpool──▶ valid?
+  gateway ──Argon2id hash new password in threadpool──▶ new hash
+  gateway ──conditional UPDATE password_hash (CAS)──▶ PostgreSQL
+  gateway ──OK,Your password has been changed──▶ client
+```
+
+- A missing/expired session returns `NO,Not logged in`; no user lookup occurs.
+- The old password is verified against the stored Argon2id or legacy bcrypt hash before
+  any write. Wrong old passwords never modify the hash.
+- The update uses the verified hash as `expected_password_hash`; it increments
+  `users.version` and succeeds only if the stored hash is still unchanged. Lost races are
+  retried up to three times so a concurrent login that migrated bcrypt to Argon2id does
+  not block the password change. If another password change won, the new stored hash no
+  longer matches the old password and the legacy mismatch response is returned. The
+  handler never overwrites an unverified hash.
+- Sessions are not revoked by a password change in this protocol slice; the connection's
+  existing token remains valid until normal expiry/revocation.
+
+### 4.7 Active miners
 
 - Every share/session updates a TTL entry in Redis and/or `miner_sessions` in PostgreSQL
   (`expires_at`).
 - `miner_registry.py` removes entries by expiry.
 - `exporter.py` dumps the current snapshot to `minerapi.db`.
 
-### 4.6 Prices
+### 4.8 Prices
 
 - `prices.py` worker every 5 min: `httpx.AsyncClient` with timeouts, concurrent fetch via
   `asyncio.gather(..., return_exceptions=True)`, exponential backoff, no infinite loops.
@@ -575,7 +642,7 @@ All infrastructure runs with Docker Compose:
 │       │   ├── protocol.py     # strict line parser
 │       │   ├── ratelimit.py    # Redis token bucket
 │       │   ├── sessions.py     # Redis sessions
-│       │   └── handlers/       # auth, balance, transfers, history, pool_sync, misc
+│       │   └── handlers/       # auth, accounts, balance, transfers, history, pool_sync, misc
 │       ├── domain/
 │       │   ├── accounts.py
 │       │   ├── transactions.py

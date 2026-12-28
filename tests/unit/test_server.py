@@ -8,6 +8,12 @@ from typing import Any
 
 import pytest
 
+from duco_server.gateway.handlers.accounts import (
+    ChangePasswordResult,
+    ChangePasswordStatus,
+    RegisterResult,
+    RegisterStatus,
+)
 from duco_server.gateway.handlers.auth import (
     LOGIN_INVALID_RESPONSE,
     LOGIN_OK_RESPONSE,
@@ -22,7 +28,9 @@ from duco_server.gateway.handlers.misc import MiscHandler
 from duco_server.gateway.handlers.transfers import SendResult, SendStatus
 from duco_server.gateway.protocol import (
     BalanceCommand,
+    ChangePasswordCommand,
     LoginCommand,
+    RegisterCommand,
     SendCommand,
     TransactionsCommand,
     UserExistsCommand,
@@ -33,7 +41,6 @@ from duco_server.gateway.server import (
     TOO_MANY_CONNECTIONS_RESPONSE,
     UNSUPPORTED_COMMAND_RESPONSE,
     UPDATE_MINER_RESPONSE,
-    USE_WEB_WALLET_RESPONSE,
     GatewayServer,
 )
 
@@ -76,6 +83,42 @@ class FakeAuth:
         if self.revoke_error:
             raise RuntimeError("redis down")
         return True
+
+
+@dataclass
+class FakeAccounts:
+    """Account handler fake recording REGI and CHGP calls."""
+
+    register_response: str = "OK"
+    change_password_response: str = "OK,Your password has been changed"
+    register_calls: list[tuple[RegisterCommand, str]] = field(default_factory=list)
+    change_password_calls: list[tuple[ChangePasswordCommand, str | None]] = field(
+        default_factory=list
+    )
+
+    async def handle_register(
+        self,
+        command: RegisterCommand,
+        *,
+        ip_addr: str,
+    ) -> RegisterResult:
+        self.register_calls.append((command, ip_addr))
+        return RegisterResult(
+            status=RegisterStatus.OK,
+            response=self.register_response,
+        )
+
+    async def handle_change_password(
+        self,
+        command: ChangePasswordCommand,
+        *,
+        session_token: str | None,
+    ) -> ChangePasswordResult:
+        self.change_password_calls.append((command, session_token))
+        return ChangePasswordResult(
+            status=ChangePasswordStatus.OK,
+            response=self.change_password_response,
+        )
 
 
 @dataclass
@@ -254,6 +297,7 @@ class FakeListener:
 def _make_server(
     *,
     auth: FakeAuth | None = None,
+    accounts: FakeAccounts | None = None,
     balance: FakeBalance | None = None,
     send: FakeSend | None = None,
     history: FakeHistory | None = None,
@@ -263,12 +307,14 @@ def _make_server(
     port: int = 2806,
 ) -> tuple[GatewayServer, FakeAuth, FakeBalance, FakeConnectionLimiter]:
     auth_handler = auth or FakeAuth()
+    account_handler = accounts or FakeAccounts()
     balance_handler = balance or FakeBalance()
     send_handler = send or FakeSend()
     history_handler = history or FakeHistory()
     connection_limiter = limiter or FakeConnectionLimiter()
     server = GatewayServer(
         auth=auth_handler,  # type: ignore[arg-type]
+        accounts=account_handler,  # type: ignore[arg-type]
         balance=balance_handler,  # type: ignore[arg-type]
         send=send_handler,  # type: ignore[arg-type]
         history=history_handler,  # type: ignore[arg-type]
@@ -384,8 +430,6 @@ async def test_legacy_command_responses_and_unsupported_fallback() -> None:
     reader = FakeReader(
         [
             b"JOB,alice\n",
-            b"REGI,alice,pass,alice@example.com\n",
-            b"CHGP,old,new\n",
             b"DISC,alice,pass\n",
             b"PoolLoginRemove,secret,pool-1\n",
         ]
@@ -397,10 +441,51 @@ async def test_legacy_command_responses_and_unsupported_fallback() -> None:
 
     assert writer.responses() == [
         UPDATE_MINER_RESPONSE,
-        USE_WEB_WALLET_RESPONSE,
-        USE_WEB_WALLET_RESPONSE,
         "NO,Incorrect password",
         UNSUPPORTED_COMMAND_RESPONSE,
+    ]
+
+
+async def test_registration_and_password_change_commands_are_dispatched() -> None:
+    accounts = FakeAccounts()
+    reader = FakeReader(
+        [
+            b"REGI,alice,pass,Alice@Example.com\n",
+            b"CHGP,old,new\n",
+            b"LOGI,alice,good\n",
+            b"CHGP,old,new\n",
+        ]
+    )
+    writer = FakeWriter()
+    server, _, _, _ = _make_server(accounts=accounts)
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == [
+        "OK",
+        "OK,Your password has been changed",
+        "OK",
+        "OK,Your password has been changed",
+    ]
+    assert accounts.register_calls == [
+        (
+            RegisterCommand(
+                username="alice",
+                password="pass",
+                email="Alice@Example.com",
+            ),
+            "127.0.0.1",
+        ),
+    ]
+    assert accounts.change_password_calls == [
+        (
+            ChangePasswordCommand(old_password="old", new_password="new"),
+            None,
+        ),
+        (
+            ChangePasswordCommand(old_password="old", new_password="new"),
+            "token-1",
+        ),
     ]
 
 

@@ -5,8 +5,10 @@ from contextlib import asynccontextmanager
 from decimal import Decimal
 from typing import Any
 
+import pytest
+
 from duco_server.infra.db import Database
-from duco_server.infra.repos.users import UserAuthRecord, UserRepository
+from duco_server.infra.repos.users import CreateUserOutcome, UserAuthRecord, UserRepository
 
 
 class FakeConnection:
@@ -128,3 +130,84 @@ async def test_get_balance_returns_numeric_or_none() -> None:
 
     connection.fetchval_result = None
     assert await repository.get_balance("missing") is None
+
+
+async def test_create_user_inserts_parameterized_row() -> None:
+    repository, connection, pool = _repository()
+    connection.fetchval_result = "alice"
+
+    outcome = await repository.create_user(
+        username="alice",
+        password_hash="$argon2id$hash",
+        email="alice@example.com",
+    )
+
+    assert outcome is CreateUserOutcome.CREATED
+    assert pool.acquire_count == 1
+    kind, query, args = connection.calls[0]
+    assert kind == "fetchval"
+    assert query == (
+        "INSERT INTO users (username, password_hash, email) "
+        "VALUES ($1, $2, $3) "
+        "ON CONFLICT DO NOTHING "
+        "RETURNING username"
+    )
+    assert args == ("alice", "$argon2id$hash", "alice@example.com")
+
+
+async def test_create_user_classifies_username_conflict() -> None:
+    repository, connection, _ = _repository()
+    connection.row = {"username_taken": True, "email_taken": True}
+
+    outcome = await repository.create_user(
+        username="alice",
+        password_hash="$argon2id$hash",
+        email="alice@example.com",
+    )
+
+    assert outcome is CreateUserOutcome.USERNAME_TAKEN
+    assert len(connection.calls) == 2
+    kind, query, args = connection.calls[1]
+    assert kind == "fetchrow"
+    assert query == (
+        "SELECT "
+        "EXISTS(SELECT 1 FROM users WHERE username = $1) AS username_taken, "
+        "EXISTS(SELECT 1 FROM users WHERE email = $2) AS email_taken"
+    )
+    assert args == ("alice", "alice@example.com")
+
+
+async def test_create_user_classifies_email_conflict() -> None:
+    repository, connection, _ = _repository()
+    connection.row = {"username_taken": False, "email_taken": True}
+
+    outcome = await repository.create_user(
+        username="bob",
+        password_hash="$argon2id$hash",
+        email="alice@example.com",
+    )
+
+    assert outcome is CreateUserOutcome.EMAIL_TAKEN
+
+
+async def test_create_user_raises_when_conflict_is_unclassified() -> None:
+    repository, connection, _ = _repository()
+    connection.row = {"username_taken": False, "email_taken": False}
+
+    with pytest.raises(RuntimeError, match="classified"):
+        await repository.create_user(
+            username="bob",
+            password_hash="$argon2id$hash",
+            email="bob@example.com",
+        )
+
+
+async def test_create_user_raises_when_conflict_query_returns_no_row() -> None:
+    repository, _, _ = _repository()
+
+    with pytest.raises(RuntimeError, match="no row"):
+        await repository.create_user(
+            username="bob",
+            password_hash="$argon2id$hash",
+            email="bob@example.com",
+        )

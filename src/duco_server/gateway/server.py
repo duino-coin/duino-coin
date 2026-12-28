@@ -8,6 +8,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Final
 
+from duco_server.gateway.handlers.accounts import AccountHandler
 from duco_server.gateway.handlers.auth import AuthHandler
 from duco_server.gateway.handlers.balance import BalanceHandler
 from duco_server.gateway.handlers.history import HistoryHandler
@@ -43,7 +44,6 @@ PROTOCOL_ERROR_RESPONSE: Final = "NO,Invalid request"
 INTERNAL_ERROR_RESPONSE: Final = "NO,Internal server error"
 TOO_MANY_CONNECTIONS_RESPONSE: Final = "NO,Too many connections"
 UNSUPPORTED_COMMAND_RESPONSE: Final = "NO,Unsupported command"
-USE_WEB_WALLET_RESPONSE: Final = "NO,Use the web wallet"
 UPDATE_MINER_RESPONSE: Final = "BAD,Update your miner"
 
 
@@ -60,6 +60,7 @@ class GatewayServer:
         self,
         *,
         auth: AuthHandler,
+        accounts: AccountHandler,
         balance: BalanceHandler,
         send: SendHandler,
         history: HistoryHandler,
@@ -77,6 +78,7 @@ class GatewayServer:
         if command_timeout <= 0:
             raise ValueError("command timeout must be positive")
         self._auth = auth
+        self._accounts = accounts
         self._balance = balance
         self._send = send
         self._history = history
@@ -220,6 +222,15 @@ class GatewayServer:
                 response=result.response,
                 new_session_token=result.token,
             )
+        if isinstance(command, RegisterCommand):
+            register_result = await self._accounts.handle_register(command, ip_addr=ip_addr)
+            return _DispatchResult(response=register_result.response)
+        if isinstance(command, ChangePasswordCommand):
+            change_result = await self._accounts.handle_change_password(
+                command,
+                session_token=session_token,
+            )
+            return _DispatchResult(response=change_result.response)
         if isinstance(command, BalanceCommand):
             balance_result = await self._balance.handle_balance(
                 command,
@@ -245,8 +256,6 @@ class GatewayServer:
             return _DispatchResult(response=self._misc.handle_motd())
         if isinstance(command, JobCommand):
             return _DispatchResult(response=UPDATE_MINER_RESPONSE)
-        if isinstance(command, RegisterCommand | ChangePasswordCommand):
-            return _DispatchResult(response=USE_WEB_WALLET_RESPONSE)
         if isinstance(command, DisconnectCommand):
             return _DispatchResult(response="NO,Incorrect password")
         return _DispatchResult(response=UNSUPPORTED_COMMAND_RESPONSE)

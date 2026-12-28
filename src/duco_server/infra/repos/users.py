@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from decimal import Decimal
+from enum import StrEnum
 
 from duco_server.infra.db import Database
 
@@ -12,6 +13,14 @@ class UserAuthRecord:
 
     password_hash: str = field(repr=False)
     ban: int
+
+
+class CreateUserOutcome(StrEnum):
+    """Result of attempting to insert a new user account."""
+
+    CREATED = "created"
+    USERNAME_TAKEN = "username_taken"
+    EMAIL_TAKEN = "email_taken"
 
 
 class UserRepository:
@@ -33,6 +42,42 @@ class UserRepository:
             password_hash=str(row["password_hash"]),
             ban=int(row["ban"]),
         )
+
+    async def create_user(
+        self,
+        *,
+        username: str,
+        password_hash: str,
+        email: str,
+    ) -> CreateUserOutcome:
+        """Insert a new user or report which unique field was already taken."""
+        async with self._database.acquire() as connection:
+            inserted = await connection.fetchval(
+                "INSERT INTO users (username, password_hash, email) "
+                "VALUES ($1, $2, $3) "
+                "ON CONFLICT DO NOTHING "
+                "RETURNING username",
+                username,
+                password_hash,
+                email,
+            )
+            if inserted is not None:
+                return CreateUserOutcome.CREATED
+
+            conflict = await connection.fetchrow(
+                "SELECT "
+                "EXISTS(SELECT 1 FROM users WHERE username = $1) AS username_taken, "
+                "EXISTS(SELECT 1 FROM users WHERE email = $2) AS email_taken",
+                username,
+                email,
+            )
+        if conflict is None:
+            raise RuntimeError("create_user conflict query returned no row")
+        if bool(conflict["username_taken"]):
+            return CreateUserOutcome.USERNAME_TAKEN
+        if bool(conflict["email_taken"]):
+            return CreateUserOutcome.EMAIL_TAKEN
+        raise RuntimeError("create_user conflict could not be classified")
 
     async def replace_password_hash(
         self,
