@@ -1,0 +1,449 @@
+"""Tests for the asyncio gateway server connection loop."""
+
+import asyncio
+from collections import deque
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+from duco_server.gateway.handlers.auth import (
+    LOGIN_INVALID_RESPONSE,
+    LOGIN_OK_RESPONSE,
+    LoginResult,
+    LoginStatus,
+)
+from duco_server.gateway.handlers.balance import (
+    BalanceResult,
+    BalanceStatus,
+)
+from duco_server.gateway.handlers.misc import MiscHandler
+from duco_server.gateway.protocol import BalanceCommand, LoginCommand
+from duco_server.gateway.server import (
+    INTERNAL_ERROR_RESPONSE,
+    PROTOCOL_ERROR_RESPONSE,
+    TOO_MANY_CONNECTIONS_RESPONSE,
+    UNSUPPORTED_COMMAND_RESPONSE,
+    UPDATE_MINER_RESPONSE,
+    USE_WEB_WALLET_RESPONSE,
+    GatewayServer,
+)
+
+
+@dataclass
+class FakeAuth:
+    """Auth handler fake returning queued session tokens."""
+
+    tokens: list[str] = field(default_factory=lambda: ["token-1"])
+    login_delay: float = 0.0
+    fail_login: bool = False
+    login_calls: list[tuple[str, str, str]] = field(default_factory=list)
+    revoked: list[str] = field(default_factory=list)
+    revoke_error: bool = False
+
+    async def handle_login(
+        self,
+        command: LoginCommand,
+        *,
+        ip_addr: str,
+    ) -> LoginResult:
+        self.login_calls.append((command.username, command.password, ip_addr))
+        if self.login_delay > 0:
+            await asyncio.sleep(self.login_delay)
+        if self.fail_login:
+            raise RuntimeError("database down")
+        if command.password != "good":
+            return LoginResult(
+                status=LoginStatus.INVALID_CREDENTIALS,
+                response=LOGIN_INVALID_RESPONSE,
+            )
+        return LoginResult(
+            status=LoginStatus.OK,
+            response=LOGIN_OK_RESPONSE,
+            token=self.tokens.pop(0),
+        )
+
+    async def revoke_session(self, token: str) -> bool:
+        self.revoked.append(token)
+        if self.revoke_error:
+            raise RuntimeError("redis down")
+        return True
+
+
+@dataclass
+class FakeBalance:
+    """Balance handler fake recording session tokens."""
+
+    calls: list[tuple[BalanceCommand, str | None]] = field(default_factory=list)
+
+    async def handle_balance(
+        self,
+        command: BalanceCommand,
+        *,
+        session_token: str | None,
+    ) -> BalanceResult:
+        self.calls.append((command, session_token))
+        if session_token is None:
+            return BalanceResult(
+                status=BalanceStatus.NOT_LOGGED_IN,
+                response="NO,Not logged in",
+            )
+        return BalanceResult(
+            status=BalanceStatus.OK,
+            response="12.5",
+            balance=Decimal("12.5"),
+        )
+
+
+@dataclass
+class FakeConnectionLimiter:
+    """Connection limiter fake recording acquire/release calls."""
+
+    allow: bool = True
+    acquired: list[str] = field(default_factory=list)
+    released: list[str] = field(default_factory=list)
+
+    async def acquire(self, ip_addr: str) -> bool:
+        self.acquired.append(ip_addr)
+        return self.allow
+
+    async def release(self, ip_addr: str) -> None:
+        self.released.append(ip_addr)
+
+
+class FakeReader:
+    """Stream reader fake yielding preloaded lines or exceptions."""
+
+    def __init__(self, lines: list[bytes | Exception]) -> None:
+        self.lines: deque[bytes | Exception] = deque(lines)
+        self.read_calls = 0
+
+    async def readline(self) -> bytes:
+        self.read_calls += 1
+        if not self.lines:
+            return b""
+        item = self.lines.popleft()
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class BlockingReader:
+    """Stream reader that blocks until canceled or timed out."""
+
+    def __init__(self) -> None:
+        self.read_calls = 0
+
+    async def readline(self) -> bytes:
+        self.read_calls += 1
+        await asyncio.Event().wait()
+        return b""
+
+
+class FakeWriter:
+    """Stream writer fake capturing responses and close state."""
+
+    def __init__(
+        self,
+        *,
+        peer: tuple[str, int] | None = ("127.0.0.1", 40000),
+        fail_write: bool = False,
+    ) -> None:
+        self.peer = peer
+        self.fail_write = fail_write
+        self.chunks: list[bytes] = []
+        self.closed = False
+        self.wait_closed_calls = 0
+
+    def write(self, data: bytes) -> None:
+        if self.fail_write:
+            raise ConnectionError("broken pipe")
+        self.chunks.append(data)
+
+    async def drain(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        self.wait_closed_calls += 1
+
+    def is_closing(self) -> bool:
+        return self.closed
+
+    def get_extra_info(self, name: str) -> object:
+        if name == "peername":
+            return self.peer
+        return None
+
+    def responses(self) -> list[str]:
+        return [chunk.decode("utf-8").removesuffix("\n") for chunk in self.chunks]
+
+
+class FakeListener:
+    """Fake asyncio.Server listener."""
+
+    def __init__(self) -> None:
+        self.closed = False
+        self.served = False
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        return None
+
+    async def serve_forever(self) -> None:
+        self.served = True
+
+
+def _make_server(
+    *,
+    auth: FakeAuth | None = None,
+    balance: FakeBalance | None = None,
+    limiter: FakeConnectionLimiter | None = None,
+    idle_timeout: float = 1.0,
+    command_timeout: float = 1.0,
+    port: int = 2806,
+) -> tuple[GatewayServer, FakeAuth, FakeBalance, FakeConnectionLimiter]:
+    auth_handler = auth or FakeAuth()
+    balance_handler = balance or FakeBalance()
+    connection_limiter = limiter or FakeConnectionLimiter()
+    server = GatewayServer(
+        auth=auth_handler,  # type: ignore[arg-type]
+        balance=balance_handler,  # type: ignore[arg-type]
+        misc=MiscHandler(server_ver="2.0.0", motd="Welcome"),
+        connection_limiter=connection_limiter,  # type: ignore[arg-type]
+        host="127.0.0.1",
+        port=port,
+        idle_timeout=idle_timeout,
+        command_timeout=command_timeout,
+    )
+    return server, auth_handler, balance_handler, connection_limiter
+
+
+def test_gateway_server_validates_arguments() -> None:
+    with pytest.raises(ValueError, match="port"):
+        _make_server(port=65536)
+    with pytest.raises(ValueError, match="port"):
+        _make_server(port=-1)
+    with pytest.raises(ValueError, match="idle timeout"):
+        _make_server(idle_timeout=0)
+    with pytest.raises(ValueError, match="command timeout"):
+        _make_server(command_timeout=0)
+
+
+async def test_start_serve_and_close_listener(monkeypatch: pytest.MonkeyPatch) -> None:
+    listener = FakeListener()
+    captured: dict[str, Any] = {}
+
+    async def fake_start_server(callback: Any, **kwargs: Any) -> FakeListener:
+        captured["callback"] = callback
+        captured.update(kwargs)
+        return listener
+
+    monkeypatch.setattr(asyncio, "start_server", fake_start_server)
+    server, _, _, _ = _make_server(port=2810)
+
+    started = await server.start()
+    assert started is listener
+    assert captured["host"] == "127.0.0.1"
+    assert captured["port"] == 2810
+    assert captured["limit"] == 2050
+    assert callable(captured["callback"])
+
+    with pytest.raises(RuntimeError, match="already started"):
+        await server.start()
+
+    await server.serve_forever()
+    assert listener.served is True
+
+    await server.close()
+    assert listener.closed is True
+
+
+async def test_close_without_start_is_noop() -> None:
+    server, _, _, _ = _make_server()
+    await server.close()
+
+
+async def test_connection_dispatches_commands_and_binds_session() -> None:
+    auth = FakeAuth(tokens=["token-1", "token-2"])
+    reader = FakeReader(
+        [
+            b"VER\n",
+            b"PING\n",
+            b"MOTD\n",
+            b"LOGI,alice,good\n",
+            b"BALA\n",
+            b"BALA,bob\n",
+            b"LOGI,alice,good\n",
+            b"BALA\n",
+        ]
+    )
+    writer = FakeWriter()
+    server, _, balance, limiter = _make_server(auth=auth)
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == [
+        "2.0.0",
+        "Pong!",
+        "Welcome",
+        "OK",
+        "12.5",
+        "12.5",
+        "OK",
+        "12.5",
+    ]
+    assert auth.login_calls == [
+        ("alice", "good", "127.0.0.1"),
+        ("alice", "good", "127.0.0.1"),
+    ]
+    assert [token for _, token in balance.calls] == ["token-1", "token-1", "token-2"]
+    assert balance.calls[1][0] == BalanceCommand(username="bob")
+    assert auth.revoked == ["token-1", "token-2"]
+    assert limiter.acquired == ["127.0.0.1"]
+    assert limiter.released == ["127.0.0.1"]
+    assert writer.closed is True
+
+
+async def test_failed_login_does_not_create_or_revoke_session() -> None:
+    reader = FakeReader([b"LOGI,alice,bad\n", b"BALA\n"])
+    writer = FakeWriter()
+    server, auth, balance, _ = _make_server()
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == [LOGIN_INVALID_RESPONSE, "NO,Not logged in"]
+    assert auth.revoked == []
+    assert balance.calls == [(BalanceCommand(), None)]
+
+
+async def test_legacy_command_responses_and_unsupported_fallback() -> None:
+    reader = FakeReader(
+        [
+            b"JOB,alice\n",
+            b"REGI,alice,pass,alice@example.com\n",
+            b"CHGP,old,new\n",
+            b"SEND,memo,bob,1\n",
+            b"DISC,alice,pass\n",
+            b"UEXI,alice\n",
+        ]
+    )
+    writer = FakeWriter()
+    server, _, _, _ = _make_server()
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == [
+        UPDATE_MINER_RESPONSE,
+        USE_WEB_WALLET_RESPONSE,
+        USE_WEB_WALLET_RESPONSE,
+        USE_WEB_WALLET_RESPONSE,
+        "NO,Incorrect password",
+        UNSUPPORTED_COMMAND_RESPONSE,
+    ]
+
+
+async def test_invalid_lines_are_rejected_and_long_lines_close_connection() -> None:
+    reader = FakeReader(
+        [
+            b"UNKNOWN\n",
+            b"PING\n",
+            ValueError("Separator is not found"),
+            b"PING\n",
+        ]
+    )
+    writer = FakeWriter()
+    server, _, _, limiter = _make_server()
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == [PROTOCOL_ERROR_RESPONSE, "Pong!", PROTOCOL_ERROR_RESPONSE]
+    assert reader.read_calls == 3
+    assert writer.closed is True
+    assert limiter.released == ["127.0.0.1"]
+
+
+async def test_connection_limit_denies_without_reading_or_releasing() -> None:
+    reader = FakeReader([b"PING\n"])
+    writer = FakeWriter(peer=None)
+    limiter = FakeConnectionLimiter(allow=False)
+    server, _, _, _ = _make_server(limiter=limiter)
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert limiter.acquired == ["unknown"]
+    assert limiter.released == []
+    assert reader.read_calls == 0
+    assert writer.responses() == [TOO_MANY_CONNECTIONS_RESPONSE]
+    assert writer.closed is True
+
+
+async def test_idle_timeout_closes_connection() -> None:
+    reader = BlockingReader()
+    writer = FakeWriter()
+    server, _, _, limiter = _make_server(idle_timeout=0.01)
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert reader.read_calls == 1
+    assert writer.chunks == []
+    assert writer.closed is True
+    assert limiter.released == ["127.0.0.1"]
+
+
+async def test_command_timeout_returns_generic_error() -> None:
+    auth = FakeAuth(login_delay=0.05)
+    reader = FakeReader([b"LOGI,alice,good\n"])
+    writer = FakeWriter()
+    server, _, _, limiter = _make_server(auth=auth, command_timeout=0.01)
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == [INTERNAL_ERROR_RESPONSE]
+    assert writer.closed is True
+    assert limiter.released == ["127.0.0.1"]
+
+
+async def test_handler_error_returns_generic_error_and_revokes_session() -> None:
+    auth = FakeAuth(fail_login=True)
+    reader = FakeReader([b"LOGI,alice,good\n"])
+    writer = FakeWriter()
+    server, _, _, limiter = _make_server(auth=auth)
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == [INTERNAL_ERROR_RESPONSE]
+    assert writer.closed is True
+    assert limiter.released == ["127.0.0.1"]
+
+
+async def test_revocation_errors_do_not_break_cleanup() -> None:
+    auth = FakeAuth(revoke_error=True)
+    reader = FakeReader([b"LOGI,alice,good\n"])
+    writer = FakeWriter()
+    server, _, _, limiter = _make_server(auth=auth)
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == ["OK"]
+    assert auth.revoked == ["token-1"]
+    assert writer.closed is True
+    assert limiter.released == ["127.0.0.1"]
+
+
+async def test_write_failure_stops_connection_cleanly() -> None:
+    auth = FakeAuth()
+    reader = FakeReader([b"LOGI,alice,good\n"])
+    writer = FakeWriter(fail_write=True)
+    server, _, _, limiter = _make_server(auth=auth)
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert auth.revoked == ["token-1"]
+    assert writer.closed is True
+    assert limiter.released == ["127.0.0.1"]

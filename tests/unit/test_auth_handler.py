@@ -56,13 +56,18 @@ class FakeUsers:
 
 @dataclass
 class FakeSessions:
-    """Session store fake capturing created tokens."""
+    """Session store fake capturing created and revoked tokens."""
 
     created: list[str] = field(default_factory=list)
+    revoked: list[str] = field(default_factory=list)
 
     async def create(self, username: str) -> str:
         self.created.append(username)
         return f"token-{username}"
+
+    async def revoke(self, token: str) -> bool:
+        self.revoked.append(token)
+        return True
 
 
 @dataclass
@@ -253,3 +258,11 @@ async def test_user_rate_limit_short_circuits_lookup() -> None:
 def test_login_result_repr_hides_token() -> None:
     result = LoginResult(status=LoginStatus.OK, response=LOGIN_OK_RESPONSE, token="secret-token")
     assert "secret-token" not in repr(result)
+
+
+async def test_revoke_session_delegates_to_session_store() -> None:
+    users = FakeUsers()
+    handler, sessions, _ = _handler(users=users)
+
+    assert await handler.revoke_session("token-alice") is True
+    assert sessions.revoked == ["token-alice"]

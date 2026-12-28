@@ -110,3 +110,7 @@ class AuthHandler:
             response=LOGIN_OK_RESPONSE,
             token=token,
         )
+
+    async def revoke_session(self, token: str) -> bool:
+        """Revoke a session token, for example when its connection closes."""
+        return await self._sessions.revoke(token)

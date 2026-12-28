@@ -1,1 +1,266 @@
-"""Asyncio TCP server: TLS, connection lifecycle, timeouts and graceful shutdown."""
+"""Asyncio TCP server: connection lifecycle, timeouts and graceful shutdown."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from contextlib import suppress
+from dataclasses import dataclass
+from typing import Final
+
+from duco_server.gateway.handlers.auth import AuthHandler
+from duco_server.gateway.handlers.balance import BalanceHandler
+from duco_server.gateway.handlers.misc import MiscHandler
+from duco_server.gateway.protocol import (
+    MAX_LINE_BYTES,
+    BalanceCommand,
+    ChangePasswordCommand,
+    Command,
+    DisconnectCommand,
+    JobCommand,
+    LoginCommand,
+    MotdCommand,
+    PingCommand,
+    ProtocolError,
+    RegisterCommand,
+    SendCommand,
+    VerCommand,
+    parse_line,
+)
+from duco_server.gateway.ratelimit import ConnectionLimiter
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_HOST: Final = "0.0.0.0"  # noqa: S104 - protocol listener is configured/reached through Caddy
+DEFAULT_PORT: Final = 2806
+DEFAULT_IDLE_TIMEOUT_SECONDS: Final = 60.0
+DEFAULT_COMMAND_TIMEOUT_SECONDS: Final = 10.0
+PROTOCOL_ERROR_RESPONSE: Final = "NO,Invalid request"
+INTERNAL_ERROR_RESPONSE: Final = "NO,Internal server error"
+TOO_MANY_CONNECTIONS_RESPONSE: Final = "NO,Too many connections"
+UNSUPPORTED_COMMAND_RESPONSE: Final = "NO,Unsupported command"
+USE_WEB_WALLET_RESPONSE: Final = "NO,Use the web wallet"
+UPDATE_MINER_RESPONSE: Final = "BAD,Update your miner"
+
+
+@dataclass(frozen=True, slots=True)
+class _DispatchResult:
+    response: str
+    new_session_token: str | None = None
+
+
+class GatewayServer:
+    """Accept TCP connections and dispatch parsed protocol commands to handlers."""
+
+    def __init__(
+        self,
+        *,
+        auth: AuthHandler,
+        balance: BalanceHandler,
+        misc: MiscHandler,
+        connection_limiter: ConnectionLimiter,
+        host: str = DEFAULT_HOST,
+        port: int = DEFAULT_PORT,
+        idle_timeout: float = DEFAULT_IDLE_TIMEOUT_SECONDS,
+        command_timeout: float = DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    ) -> None:
+        if not 0 <= port <= 65535:
+            raise ValueError("port must be between 0 and 65535")
+        if idle_timeout <= 0:
+            raise ValueError("idle timeout must be positive")
+        if command_timeout <= 0:
+            raise ValueError("command timeout must be positive")
+        self._auth = auth
+        self._balance = balance
+        self._misc = misc
+        self._connection_limiter = connection_limiter
+        self._host = host
+        self._port = port
+        self._idle_timeout = idle_timeout
+        self._command_timeout = command_timeout
+        self._server: asyncio.Server | None = None
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._writers: set[asyncio.StreamWriter] = set()
+
+    async def start(self) -> asyncio.Server:
+        """Start listening for protocol connections."""
+        if self._server is not None:
+            raise RuntimeError("gateway server is already started")
+        self._server = await asyncio.start_server(
+            self._on_client_connected,
+            host=self._host,
+            port=self._port,
+            limit=MAX_LINE_BYTES + 2,
+        )
+        return self._server
+
+    async def serve_forever(self) -> None:
+        """Start if needed and serve until the listener is closed."""
+        server = self._server
+        if server is None:
+            server = await self.start()
+        await server.serve_forever()
+
+    async def close(self) -> None:
+        """Stop accepting connections, close clients and wait for their tasks."""
+        server = self._server
+        self._server = None
+        if server is not None:
+            server.close()
+            await server.wait_closed()
+        for writer in list(self._writers):
+            with suppress(Exception):
+                if not writer.is_closing():
+                    writer.close()
+        tasks = list(self._tasks)
+        if tasks:
+            done, pending = await asyncio.wait(tasks, timeout=5.0)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                with suppress(BaseException):
+                    task.result()
+
+    def _on_client_connected(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        task = asyncio.create_task(self.handle_connection(reader, writer))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def handle_connection(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        """Process one client connection until EOF, timeout or protocol failure."""
+        peer_ip = _peer_ip(writer)
+        if not await self._connection_limiter.acquire(peer_ip):
+            await self._safe_write(writer, TOO_MANY_CONNECTIONS_RESPONSE)
+            await _close_writer(writer)
+            return
+
+        self._writers.add(writer)
+        session_token: str | None = None
+        try:
+            while True:
+                try:
+                    raw_line = await asyncio.wait_for(
+                        reader.readline(),
+                        timeout=self._idle_timeout,
+                    )
+                except TimeoutError:
+                    break
+                except ValueError:
+                    await self._safe_write(writer, PROTOCOL_ERROR_RESPONSE)
+                    break
+                except (ConnectionError, OSError):
+                    break
+                if not raw_line:
+                    break
+
+                try:
+                    command = parse_line(raw_line)
+                except ProtocolError:
+                    if not await self._safe_write(writer, PROTOCOL_ERROR_RESPONSE):
+                        break
+                    continue
+
+                try:
+                    dispatched = await asyncio.wait_for(
+                        self._dispatch(command, session_token=session_token, ip_addr=peer_ip),
+                        timeout=self._command_timeout,
+                    )
+                except TimeoutError:
+                    logger.warning("protocol command timed out")
+                    await self._safe_write(writer, INTERNAL_ERROR_RESPONSE)
+                    break
+                except Exception:
+                    logger.exception("unhandled protocol handler error")
+                    await self._safe_write(writer, INTERNAL_ERROR_RESPONSE)
+                    break
+
+                if dispatched.new_session_token is not None:
+                    if session_token is not None and session_token != dispatched.new_session_token:
+                        await self._revoke_session(session_token)
+                    session_token = dispatched.new_session_token
+
+                if not await self._safe_write(writer, dispatched.response):
+                    break
+        finally:
+            if session_token is not None:
+                await self._revoke_session(session_token)
+            self._writers.discard(writer)
+            with suppress(Exception):
+                await self._connection_limiter.release(peer_ip)
+            await _close_writer(writer)
+
+    async def _dispatch(
+        self,
+        command: Command,
+        *,
+        session_token: str | None,
+        ip_addr: str,
+    ) -> _DispatchResult:
+        if isinstance(command, LoginCommand):
+            result = await self._auth.handle_login(command, ip_addr=ip_addr)
+            return _DispatchResult(
+                response=result.response,
+                new_session_token=result.token,
+            )
+        if isinstance(command, BalanceCommand):
+            balance_result = await self._balance.handle_balance(
+                command,
+                session_token=session_token,
+            )
+            return _DispatchResult(response=balance_result.response)
+        if isinstance(command, VerCommand):
+            return _DispatchResult(response=self._misc.handle_ver())
+        if isinstance(command, PingCommand):
+            return _DispatchResult(response=self._misc.handle_ping())
+        if isinstance(command, MotdCommand):
+            return _DispatchResult(response=self._misc.handle_motd())
+        if isinstance(command, JobCommand):
+            return _DispatchResult(response=UPDATE_MINER_RESPONSE)
+        if isinstance(command, RegisterCommand | ChangePasswordCommand | SendCommand):
+            return _DispatchResult(response=USE_WEB_WALLET_RESPONSE)
+        if isinstance(command, DisconnectCommand):
+            return _DispatchResult(response="NO,Incorrect password")
+        return _DispatchResult(response=UNSUPPORTED_COMMAND_RESPONSE)
+
+    async def _revoke_session(self, token: str) -> None:
+        try:
+            await self._auth.revoke_session(token)
+        except Exception:
+            logger.exception("failed to revoke session token")
+
+    async def _safe_write(
+        self,
+        writer: asyncio.StreamWriter,
+        response: str,
+    ) -> bool:
+        try:
+            writer.write(f"{response}\n".encode())
+            await writer.drain()
+        except (ConnectionError, OSError):
+            return False
+        return True
+
+
+def _peer_ip(writer: asyncio.StreamWriter) -> str:
+    peer = writer.get_extra_info("peername")
+    if isinstance(peer, tuple) and peer and isinstance(peer[0], str):
+        return peer[0]
+    return "unknown"
+
+
+async def _close_writer(writer: asyncio.StreamWriter) -> None:
+    with suppress(Exception):
+        if not writer.is_closing():
+            writer.close()
+    with suppress(Exception):
+        await writer.wait_closed()

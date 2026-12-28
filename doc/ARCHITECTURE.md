@@ -74,14 +74,21 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
 ### 3.1 Protocol gateway (`gateway/`)
 
 - Stateless `asyncio` process(es), horizontally scalable behind Caddy or `SO_REUSEPORT`.
-- `asyncio.start_server` with configurable native TLS, read limits, idle and per-command
-  timeouts, backpressure and graceful shutdown on `SIGTERM`.
+- `server.py`: `GatewayServer` uses `asyncio.start_server` with a `2048 + 2` byte stream
+  limit, 60 s idle timeout, 10 s per-command timeout, one newline-terminated response
+  per command, and graceful listener/client shutdown. Each accepted socket requires a
+  slot from `ConnectionLimiter` (released on disconnect). The handler tracks the
+  connection's session token: successful `LOGI` updates it, re-login revokes the previous
+  token, and connection close revokes the current token. Internal errors and timeouts
+  return a generic `NO,Internal server error` while details stay in logs. Native TLS
+  remains optional at the gateway when not terminated by Caddy.
 - Strict line parser (`protocol.py`): UTF-8 only, maximum 2048 bytes, maximum 8 fields,
   control characters rejected, typed command dataclasses and `ProtocolErrorCode` errors.
   Structured `Pool*` payloads are JSON validated with frozen Pydantic models that forbid
   unknown fields; `GTXL` limits are capped at 15 transactions for legacy compatibility.
 - Handlers:
-  - `VER`, `PING`, `MOTD`.
+  - `VER`, `PING`, `MOTD` (`MiscHandler`): version string, `Pong!` and configurable
+    single-line message with validation against newline/control-character injection.
   - `LOGI`: Argon2id/bcrypt verification in threadpool + atomic Redis rate limit +
     session token creation (`AuthHandler` in `handlers/auth.py`). Successful logins
     against legacy bcrypt hashes rehash the password to Argon2id and persist it through
@@ -97,8 +104,10 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
   - `DISC`: authenticated admin only.
   - `PoolSync`, `PoolLogin`, `PoolLoginAdd`, `PoolLoginRemove`: HMAC/mTLS authentication,
     Pydantic payload validation, idempotent rewards.
-  - `JOB`, `SEND`, `REGI`, `CHGP`: keep protocol-compatible responses so existing clients
-    are not broken, with no unused logic behind them.
+  - `JOB`, `SEND`, `REGI`, `CHGP`, `DISC`: keep protocol-compatible responses so existing
+    clients are not broken (`BAD,Update your miner`, `NO,Use the web wallet`,
+    `NO,Incorrect password`); other unimplemented commands return
+    `NO,Unsupported command` instead of silently dropping the connection.
 - The gateway never touches storage directly; it calls the domain/repositories.
 - `sessions.py`: random token (`secrets.token_urlsafe(32)`), 24 h default TTL, stored in
   Redis (`session:{token}`) with `SET NX EX`; collisions are retried up to 3 times.
@@ -200,8 +209,9 @@ client ──LOGI,user,pass──▶ gateway
   Argon2 parameters) and the handler calls `UserRepository.replace_password_hash` to
   persist the fresh Argon2id hash before creating the Redis session. Failed logins,
   unknown users and banned accounts never modify the stored hash. The legacy `LOGI`
-  response remains `OK`; the session token is returned in `LoginResult.token` for the
-  connection layer to associate with the connection.
+  response remains `OK`; the session token is returned in `LoginResult.token` only to
+  the server connection loop, which keeps it in connection state, revokes any previous
+  token on re-login, and revokes the active token when the TCP connection closes.
 - Failed attempts are counted atomically in Redis with a time window.
 - Internal errors are logged with a correlation id; the client gets a generic message.
 
