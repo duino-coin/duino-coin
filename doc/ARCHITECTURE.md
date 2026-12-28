@@ -92,8 +92,8 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
   - `JOB`, `SEND`, `REGI`, `CHGP`: keep protocol-compatible responses so existing clients
     are not broken, with no unused logic behind them.
 - The gateway never touches storage directly; it calls the domain/repositories.
-- `sessions.py`: random token (`secrets.token_urlsafe`), TTL, stored in Redis
-  (`session:{token}`).
+- `sessions.py`: random token (`secrets.token_urlsafe(32)`), 24 h default TTL, stored in
+  Redis (`session:{token}`) with `SET NX EX`; collisions are retried up to 3 times.
 - `ratelimit.py`: Redis token bucket per IP and per user, plus a concurrent connection
   limit per IP.
 
