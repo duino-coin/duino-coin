@@ -1,0 +1,466 @@
+# Architecture — Duino-Coin Master Server
+
+Design of the new Duino-Coin Master Server: Python 3.12+ with `asyncio`, PostgreSQL 18,
+Redis 7, Caddy as edge proxy and Docker for the infrastructure.
+
+- **Scope**: the master server (protocol gateway, domain logic, workers, data layer) and
+  the infrastructure it runs on.
+- **Separate service**: `app.py` (REST API, Flask/gunicorn) is not part of this server and
+  is not modified. The master server exposes compatible read-models for it.
+
+---
+
+## 1. Design principles
+
+1. **Separate planes**: stateless protocol gateway (N replicas) ↔ domain ↔ storage
+   (PostgreSQL + Redis).
+2. **PostgreSQL 18 is the source of truth** for users, balances, transactions, blocks,
+   pools, alt-accounts, prices and audit data. Redis holds hot state, caches and queues.
+3. **Transactional, idempotent balance changes**: every balance change is an atomic SQL
+   transaction with an idempotency key.
+4. **Async I/O end to end**: `asyncio` + `uvloop`, `asyncpg`, `redis.asyncio`,
+   `httpx.AsyncClient`; bcrypt and CPU-bound work run in a threadpool.
+5. **No mutable global state** in processes: sessions, active miners and caches live in
+   Redis/PostgreSQL.
+6. **Untrusted input by default**: strict parser, Pydantic validation, size limits, atomic
+   Redis rate limit, HMAC/mTLS for pools.
+7. **Explicit operations**: `arq` workers, healthchecks, Prometheus metrics, structured JSON
+   logs, PITR backups and graceful shutdown.
+8. **Single validated configuration** loaded from the environment (`pydantic-settings`),
+   with no secrets in code.
+
+---
+
+## 2. System overview
+
+```
+                        ┌──────────────────────────────┐
+  miners / pools ──────▶│ Caddy (Docker, edge proxy)   │
+                        │ TCP :2806-2815 (caddy-l4)    │
+                        └──────────────┬───────────────┘
+                                       ▼
+                 ┌────────────────────────────────────────┐
+                 │ Gateway (asyncio, N replicas)          │
+                 │ strict parser · handlers · rate limit  │
+                 └───────┬─────────────────────┬──────────┘
+                         ▼                     ▼
+               ┌──────────────────┐  ┌──────────────────┐
+               │ Domain + repos   │  │ Redis 7 (Docker) │
+               │ accounts · txs   │  │ sessions · rl ·  │
+               │ mining · pools   │  │ miners TTL · arq │
+               └────────┬─────────┘  └────────▲─────────┘
+                        ▼                     │
+               ┌──────────────────┐           │
+               │ PostgreSQL 18    │◀──────────┘
+               │ (Docker)         │
+               └────────▲─────────┘
+                        │
+        ┌───────────────┴───────────────┐
+        │ Workers (arq)                 │
+        │ prices · miner_registry ·     │
+        │ backups · promo · alts        │
+        │ exporter → read-models        │
+        └───────────────┬───────────────┘
+                        ▼
+        ┌──────────────────────────────┐
+        │ app.py (REST API, untouched) │
+        └──────────────────────────────┘
+```
+
+---
+
+## 3. Components
+
+### 3.1 Protocol gateway (`gateway/`)
+
+- Stateless `asyncio` process(es), horizontally scalable behind Caddy or `SO_REUSEPORT`.
+- `asyncio.start_server` with configurable native TLS, read limits, idle and per-command
+  timeouts, backpressure and graceful shutdown on `SIGTERM`.
+- Strict line parser (`protocol.py`): maximum 2048 bytes, maximum field count, typed
+  commands and typed errors. Structured payloads are JSON validated with Pydantic.
+- Handlers:
+  - `VER`, `PING`, `MOTD`.
+  - `LOGI`: bcrypt in threadpool + atomic Redis rate limit + session token creation.
+  - `BALA`: balance from Redis cache (`balance:{user}`, TTL 5 s, invalidated on write) or
+    from PostgreSQL.
+  - `UEXI`, `GTXL` (paginated and limited).
+  - `DISC`: authenticated admin only.
+  - `PoolSync`, `PoolLogin`, `PoolLoginAdd`, `PoolLoginRemove`: HMAC/mTLS authentication,
+    Pydantic payload validation, idempotent rewards.
+  - `JOB`, `SEND`, `REGI`, `CHGP`: keep protocol-compatible responses so existing clients
+    are not broken, with no unused logic behind them.
+- The gateway never touches storage directly; it calls the domain/repositories.
+- `sessions.py`: random token (`secrets.token_urlsafe`), TTL, stored in Redis
+  (`session:{token}`).
+- `ratelimit.py`: Redis token bucket per IP and per user, plus a concurrent connection
+  limit per IP.
+
+### 3.2 Domain (`domain/`)
+
+Pure, testable logic with no network, Redis or SQL dependencies:
+
+| Module | Responsibility |
+|---|---|
+| `accounts.py` | Users, verification, bcrypt password hashing, bans, trustscore |
+| `transactions.py` | Rewards, transfers, balances, history, idempotency |
+| `mining.py` | Share validation and block generation (when `JOB` is enabled) |
+| `pools.py` | Pool registration/sync, payload and signature validation |
+
+### 3.3 Infrastructure (`infra/`)
+
+- `db.py`: `asyncpg` pool (min 5 / max 20 connections per replica), transaction helpers
+  and timeouts.
+- `redis.py`: `redis.asyncio` client with namespaces `session:`, `rl:`, `miner:`, `job:`.
+- `repos/`: SQL always parameterized (`$1`, `$2`...), no concatenation, no `SELECT *`;
+  one module per aggregate (`users`, `transactions`, `blocks`, `pools`, `alts`, `prices`).
+- `mailer.py`: queued email delivery, templates loaded once, credentials from the
+  environment.
+
+### 3.4 Workers (`workers/`)
+
+`arq` processes independent from the gateway:
+
+| Worker | Purpose |
+|---|---|
+| `prices.py` | Fetch prices every 5 min with `httpx` (timeouts, `asyncio.gather`, backoff); insert into `price_history` |
+| `miner_registry.py` | Maintain active miners in Redis/`miner_sessions` with TTL; expire zombies |
+| `exporter.py` | Materialize SQLite/JSON read-models for the REST API |
+| `backups.py` | Run `pgbackrest`/`wal-g` PITR backups |
+| `promo.py` | Promotional emails through a rate-limited queue |
+| `alts.py` | Alt-account checks asynchronously/queued |
+| `admin.py` | Admin CLI (`typer`/`click`) separated from the server process and authenticated by OS role: ban/unban, jail, balance lookups, pool inspection |
+
+### 3.5 Configuration (`config.py`)
+
+`pydantic-settings` model loaded once at startup from environment variables:
+
+| Variable | Purpose |
+|---|---|
+| `DATABASE_URL` | `postgresql://duco:...@postgres:5432/duco` |
+| `REDIS_URL` | `redis://redis:6379/0` |
+| `SERVER_VER` | Version announced to clients |
+| `PORTS` | Protocol ports (`2806-2815`) |
+| `HMAC_SECRET` | Pool payload signing key |
+| `SMTP_*`, `DUCO_EMAIL`, `DUCO_EMAIL_PASS` | Outgoing mail |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | OAuth if needed |
+| `LOG_LEVEL` | Log level |
+
+No secret has a default value; `.env` is local only, ignored by git and `600` permissions.
+
+---
+
+## 4. Flows
+
+### 4.1 Login (`LOGI`)
+
+```
+client ──LOGI,user,pass──▶ gateway
+  gateway ──rate-limit(ip,user) Redis──▶ allow?
+  gateway ──SELECT password_hash,ban FROM users──▶ PostgreSQL
+  gateway ──bcrypt in threadpool──▶ verify
+  gateway ──SET session:{token} TTL──▶ Redis
+  gateway ──OK──▶ client
+```
+
+- No master passwords; authentication only against the user's bcrypt hash.
+- Failed attempts are counted atomically in Redis with a time window.
+- Internal errors are logged with a correlation id; the client gets a generic message.
+
+### 4.2 Balance (`BALA`)
+
+1. Validate session in Redis.
+2. Read `balance:{user}` from Redis (TTL 5 s) or `SELECT balance FROM users`.
+3. Every balance write invalidates the Redis key.
+
+### 4.3 Reward (`PoolSync`)
+
+```
+PoolSync (JSON + HMAC) ─▶ Pydantic validation
+  per user: BEGIN
+    INSERT INTO transactions(..., idempotency_key)
+      ON CONFLICT (idempotency_key) DO NOTHING
+    UPDATE users SET balance = balance + $1, version = version + 1
+      WHERE username = $2 RETURNING balance
+  COMMIT
+```
+
+- Retries with the same `idempotency_key` never double-credit.
+- `idempotency_key` format: `pool_id:batch_id:entry_id`.
+
+### 4.4 Transfer
+
+Single transaction with per-account locking (`SELECT ... FOR UPDATE`, accounts locked in
+username order to avoid deadlocks) or `UPDATE ... RETURNING`, atomic debit/credit,
+`transactions` insert and idempotency key.
+
+### 4.5 Active miners
+
+- Every share/session updates a TTL entry in Redis and/or `miner_sessions` in PostgreSQL
+  (`expires_at`).
+- `miner_registry.py` removes entries by expiry.
+- `exporter.py` dumps the current snapshot to `minerapi.db`.
+
+### 4.6 Prices
+
+- `prices.py` worker every 5 min: `httpx.AsyncClient` with timeouts, concurrent fetch via
+  `asyncio.gather(..., return_exceptions=True)`, exponential backoff, no infinite loops.
+- Stores in `price_history` with `ON CONFLICT DO NOTHING` and refreshes Redis.
+
+---
+
+## 5. Data model (PostgreSQL 18)
+
+| Table | Purpose |
+|---|---|
+| `users` | Account, password hash, email, `balance NUMERIC(30,10)` with `CHECK (balance >= 0)`, flags, `version` |
+| `transactions` | Immutable movements: `delta NUMERIC(30,10)`, `kind`, `recipient`, `memo`, `tx_hash`, `legacy_tx_id`, unique `idempotency_key` |
+| `blocks` | Found blocks (unique hash) |
+| `chain_state` | Single row with `blocks` and `last_block_hash` |
+| `pools` | Registered pools and their state |
+| `miner_sessions` | Active miners with `expires_at` TTL |
+| `alt_accounts` | Normalized `(ip_addr, username, changed_at)` |
+| `chain_accounts`, `gift_cards`, `limits` | Chain addresses, gift cards, limits |
+| `price_history` | Daily `(asset, day)` price |
+| `audit_log` | Admin actions and sensitive changes |
+
+Rules:
+
+- `Decimal` in Python, `NUMERIC(30,10)` in SQL; `float` is never used for balances.
+- `TIMESTAMPTZ` for all dates.
+- Indexes on `(username, id DESC)` and `(recipient, id DESC)` for transaction history.
+- Parameterized SQL only; never `SELECT *`.
+- Schema versioned with Alembic.
+- PostgreSQL configuration: `synchronous_commit=on`, `wal_compression=on`,
+  `pg_stat_statements`, `auto_explain`, slow query logging (`250ms`), `scram-sha-256`
+  authentication, PgBouncer in transaction mode when multiple gateway replicas connect.
+- Backups: continuous PITR with `pgbackrest` or `wal-g` (weekly full, daily incremental,
+  WAL archiving); test restores are mandatory.
+
+Key indexes and constraints:
+
+```sql
+CREATE TABLE users (
+    username        TEXT PRIMARY KEY CHECK (username ~ '^[A-Za-z0-9_-]{1,64}$'),
+    password_hash   TEXT NOT NULL,
+    email           CITEXT UNIQUE,
+    balance         NUMERIC(30,10) NOT NULL DEFAULT 0 CHECK (balance >= 0),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    rig_verified    BOOLEAN NOT NULL DEFAULT FALSE,
+    trustscore      INTEGER NOT NULL DEFAULT 5,
+    ban             INTEGER NOT NULL DEFAULT 0,
+    version         BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE transactions (
+    id               BIGSERIAL PRIMARY KEY,
+    ts               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    username         TEXT NOT NULL REFERENCES users(username),
+    delta            NUMERIC(30,10) NOT NULL,
+    kind             TEXT NOT NULL,          -- reward | transfer | block | adjust
+    recipient        TEXT REFERENCES users(username),
+    memo             TEXT,
+    tx_hash          TEXT,
+    legacy_tx_id     BIGINT UNIQUE,
+    idempotency_key  TEXT UNIQUE
+);
+CREATE INDEX transactions_username_id_idx ON transactions (username, id DESC);
+CREATE INDEX transactions_recipient_id_idx ON transactions (recipient, id DESC);
+CREATE INDEX transactions_ts_idx ON transactions (ts);
+```
+
+---
+
+## 6. REST API compatibility (`app.py`)
+
+`app.py` is a separate service that consumes data produced by the master server. While it
+remains unchanged, the master server provides two interfaces:
+
+1. **Read-models** generated by `workers/exporter.py` from PostgreSQL/Redis with fixed
+   schemas and atomic writes (`tmp` + `os.replace` for JSON, WAL mode for SQLite):
+
+   | File | Content |
+   |---|---|
+   | `config/minerapi.db` | `Miners` snapshot (~10 s or on change) |
+   | `config/transactions.db` | `Transactions` history (incremental) |
+   | `config/pools_database.db` | `PoolList` |
+   | `api.json`, `config/prices.json` | Server status/prices JSON |
+   | `foundBlocks.json`, `balances.json`, `transactions.json` | Public feeds |
+   | `config/notices/*.json`, `banned.txt`, `jailed.json` | Notice and moderation lists |
+
+2. **Compatibility facade** (`compat/Server.py`): re-exports the symbols the REST service
+   imports (`DB_TIMEOUT`, `CONFIG_MINERAPI`, `SERVER_VER`, `buy_finished_mail`,
+   `CONFIG_PRICES_DB`, `CONFIG_TRANSACTIONS`, `API_JSON_URI`, `temporary_ban`,
+   `CONFIG_LIMITS`, `CONFIG_ALTS`...) with no heavy side effects on import.
+
+The contract is verified by `tests/contract/test_app_compat.py`, which starts an unmodified
+copy of `app.py` against generated files and checks its main endpoints.
+
+---
+
+## 7. Security
+
+| Control | Implementation |
+|---|---|
+| Credentials | Environment variables/secret manager; zero credentials in code; `gitleaks` in pre-commit |
+| Authentication | bcrypt in threadpool; atomic Redis rate limit; no master passwords; random-token TTL sessions |
+| SQL | Parameterized queries only; no raw-SQL command interface |
+| Network input | Strict parser, size/field limits, JSON + Pydantic; `ast.literal_eval`, `eval`, `exec`, `pickle` forbidden |
+| Pools | HMAC/mTLS, `hmac.compare_digest`, validated payloads, idempotent rewards |
+| Transport | TLS at the Caddy edge or native TLS in the gateway; only protocol ports exposed |
+| Isolation | Dedicated `duco` system/container user, `640` file permissions, no shell commands from the server |
+| Errors | Generic messages to clients; details only in structured logs with correlation id |
+| Audit | `audit_log` table for admin actions and sensitive changes |
+
+---
+
+## 8. Scalability, performance and observability
+
+- **Horizontal gateway**: N stateless replicas behind Caddy/L4; sessions in Redis;
+  `SO_REUSEPORT` where applicable.
+- **Transactions**: PostgreSQL with idempotency; read replica for workers/internal
+  queries; partitioning by user if needed.
+- **Bounded concurrency**: `arq` workers, `asyncpg` pool, per-IP connection limits and
+  timeouts on all I/O.
+- **TTL-driven state**: active miners/sessions expire automatically in Redis/PostgreSQL.
+- **Caching**: Redis for balances (short TTL + invalidation) and public snapshots.
+- **Atomic file writes** for all generated JSON.
+- **Observability**:
+  - Structured JSON logs (`timestamp`, `level`, `component`, `correlation_id`) with
+    retention and rotation.
+  - Prometheus metrics: active connections, commands/s, shares/s, p95 latency, errors, age
+    of last `PoolSync`, queue sizes, DB/Redis connections.
+  - Alerts: gateway down, slow DB, Redis down, failed backup, exporter lag, queue above
+    threshold, anomalous total balance.
+  - `/healthz` (liveness) and `/readyz` (DB/Redis ready) endpoints.
+  - Optional OpenTelemetry traces on login, reward and transfer.
+
+---
+
+## 9. Infrastructure: Docker + Caddy
+
+All infrastructure runs with Docker Compose:
+
+| Service | Image | Role |
+|---|---|---|
+| `postgres` | `postgres:18-alpine` | Source of truth. Named volume `postgres_data` → `/var/lib/postgresql` (PostgreSQL 18 layout), healthcheck `pg_isready`, port bound to `127.0.0.1:5432` |
+| `redis` | `redis:7-alpine` | Sessions, rate limit, miner TTLs, `arq` queues. AOF persistence, volume `redis_data`, healthcheck `redis-cli ping`, port bound to `127.0.0.1:6379` |
+| `caddy` | built from `infra/caddy/Dockerfile` | Edge proxy. HTTP reverse proxy and raw TCP stream proxy for protocol ports `2806-2815` using `caddy-l4` |
+
+### Caddy details
+
+- `infra/caddy/Dockerfile` builds Caddy 2 with `xcaddy` adding
+  `github.com/mholt/caddy-l4` (layer 4 support is not in the official image).
+- `infra/caddy/Caddyfile` defines layer 4 servers on ports `2806-2815`, each forwarding TCP
+  to `$DUCO_GATEWAY_HOST:<port>` (default `host.docker.internal`, resolved to the host
+  gateway via `extra_hosts: host.docker.internal:host-gateway`).
+- When the gateway runs as a container on the same Compose network, set
+  `DUCO_GATEWAY_HOST` to the gateway service name instead.
+- Caddy admin API stays internal to the container network; only `2806-2815` are published.
+- TLS: Caddy terminates HTTP; raw protocol keeps passthrough to a TLS-enabled gateway or is
+  terminated at the layer 4 proxy as clients are upgraded.
+- Compose volumes: `postgres_data`, `redis_data`, `caddy_data`, `caddy_config`.
+
+### Deployment
+
+- Infrastructure: `docker compose up -d`.
+- Application: gateway and workers run as containers on the same Compose network or as
+  `systemd` units (`duco-gateway@.service`, `duco-worker.service`) with `SIGTERM` graceful
+  shutdown and connection draining.
+- Only protocol ports are published by Caddy; PostgreSQL and Redis stay on the internal
+  network/localhost.
+
+---
+
+## 10. Folder organization
+
+```
+.
+├── docker-compose.yml          # PostgreSQL 18, Redis 7, Caddy
+├── infra/
+│   └── caddy/
+│       ├── Dockerfile          # Caddy 2 + caddy-l4
+│       └── Caddyfile           # TCP stream proxy :2806-2815
+├── pyproject.toml              # project metadata, ruff, mypy, pytest, coverage
+├── uv.lock                     # locked dependencies
+├── lefthook.yml                # pre-commit / pre-push / commit-msg hooks
+├── .github/
+│   ├── workflows/ci.yml        # lock check, ruff, mypy, pytest, pip-audit
+│   └── dependabot.yml          # weekly updates (uv, actions, docker)
+├── doc/
+│   └── ARCHITECTURE.md         # this document
+├── scripts/
+│   └── validate-commit-msg.sh  # Conventional Commits validation
+├── src/
+│   └── duco_server/
+│       ├── __init__.py
+│       ├── config.py           # pydantic-settings
+│       ├── main.py             # gateway / worker entrypoints
+│       ├── gateway/
+│       │   ├── server.py       # asyncio server, TLS, lifecycle
+│       │   ├── protocol.py     # strict line parser
+│       │   ├── ratelimit.py    # Redis token bucket
+│       │   ├── sessions.py     # Redis sessions
+│       │   └── handlers/       # auth, balance, pool_sync, misc
+│       ├── domain/
+│       │   ├── accounts.py
+│       │   ├── transactions.py
+│       │   ├── mining.py
+│       │   └── pools.py
+│       ├── infra/
+│       │   ├── db.py
+│       │   ├── redis.py
+│       │   ├── mailer.py
+│       │   └── repos/          # users, transactions, blocks, pools, alts, prices
+│       ├── workers/
+│       │   ├── prices.py
+│       │   ├── miner_registry.py
+│       │   ├── exporter.py
+│       │   ├── backups.py
+│       │   ├── promo.py
+│       │   ├── alts.py
+│       │   └── admin.py
+│       └── compat/
+│           └── Server.py       # facade for app.py
+└── tests/
+    ├── unit/
+    ├── integration/
+    ├── contract/
+    └── test_package.py
+```
+
+Module boundaries:
+
+- `gateway/` only parses protocol, manages connections/sessions and calls `domain/`.
+- `domain/` contains business rules and depends on repository interfaces, not on network
+  or concrete database drivers.
+- `infra/` implements PostgreSQL, Redis, repositories and mail delivery.
+- `workers/` are separate entrypoints sharing `domain/` and `infra/`.
+- `compat/` and `exporter.py` are the only bridges to the external REST service.
+
+---
+
+## 11. Quality tooling
+
+- **Environment**: `uv` with `uv.lock`; Python 3.12+; `lefthook install` for git hooks.
+- **Lint/format**: `ruff check`, `ruff format --check`.
+- **Types**: `mypy --strict` on `src/`.
+- **Tests**: `pytest` + `pytest-asyncio` + `pytest-cov`, minimum 80% coverage; unit,
+  integration (PostgreSQL/Redis testcontainers) and contract tests.
+- **Security**: `pip-audit`, `gitleaks`.
+- **Hooks**:
+  - pre-commit: `uv lock --check`, ruff lint/format, mypy.
+  - pre-push: pytest with coverage threshold, `pip-audit`.
+  - commit-msg: Conventional Commits validation.
+- **CI**: GitHub Actions runs lock check, sync, ruff, mypy, pytest+coverage and pip-audit.
+- **Dependencies**: Dependabot weekly PRs for `uv`, GitHub Actions and Docker.
+- **Commands**:
+
+```bash
+uv sync
+uv run ruff check .
+uv run ruff format --check .
+uv run mypy
+uv run pytest --cov=duco_server --cov-report=term-missing --cov-fail-under=80
+uv run pip-audit
+uv lock --check
+```

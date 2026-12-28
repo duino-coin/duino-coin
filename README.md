@@ -8,6 +8,9 @@
 
 This branch of the Duino-Coin repository contains the source code of the master-server and documentation for it.
 
+## Documentation
+Architecture and improvements are documented in [doc/ARCHITECTURE.md](doc/ARCHITECTURE.md).
+
 ## Contributing
 Contributions are welcome! If you'd like to help improve Duino-Coin, please check out our [Contribution Guide](CONTRIBUTING.md).
 
