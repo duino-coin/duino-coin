@@ -1,1 +1,148 @@
 """Entrypoints for the gateway and worker processes."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import signal
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from redis.asyncio import Redis as AsyncRedis
+
+from duco_server.config import Settings, get_settings, parse_ports
+from duco_server.gateway.balance_cache import BalanceCache
+from duco_server.gateway.handlers.auth import AuthHandler
+from duco_server.gateway.handlers.balance import BalanceHandler
+from duco_server.gateway.handlers.misc import MiscHandler
+from duco_server.gateway.ratelimit import ConnectionLimiter, RateLimiter
+from duco_server.gateway.server import GatewayServer
+from duco_server.gateway.sessions import SessionStore
+from duco_server.infra.db import Database
+from duco_server.infra.redis import create_redis_client
+from duco_server.infra.repos.users import UserRepository
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class GatewayApplication:
+    """Owns the database pool, Redis client and TCP gateway listeners."""
+
+    database: Database
+    redis: AsyncRedis
+    servers: tuple[GatewayServer, ...]
+
+    @classmethod
+    async def create(cls, settings: Settings) -> GatewayApplication:
+        """Build the gateway dependency graph for every configured port."""
+        database = await Database.connect(settings.database_url)
+        try:
+            redis = create_redis_client(settings.redis_url)
+        except Exception:
+            await database.close()
+            raise
+
+        try:
+            users = UserRepository(database)
+            sessions = SessionStore(redis)
+            rate_limiter = RateLimiter(redis)
+            connection_limiter = ConnectionLimiter(redis)
+            balance_cache = BalanceCache(redis)
+            auth = AuthHandler(
+                users=users,
+                sessions=sessions,
+                rate_limiter=rate_limiter,
+            )
+            balance = BalanceHandler(
+                sessions=sessions,
+                users=users,
+                cache=balance_cache,
+            )
+            misc = MiscHandler(server_ver=settings.server_ver)
+            servers = tuple(
+                GatewayServer(
+                    auth=auth,
+                    balance=balance,
+                    misc=misc,
+                    connection_limiter=connection_limiter,
+                    port=port,
+                )
+                for port in parse_ports(settings.ports)
+            )
+        except Exception:
+            await redis.aclose()
+            await database.close()
+            raise
+        return cls(database=database, redis=redis, servers=servers)
+
+    async def start(self) -> None:
+        """Start every listener, rolling back already-started listeners on failure."""
+        started: list[GatewayServer] = []
+        try:
+            for server in self.servers:
+                await server.start()
+                started.append(server)
+        except Exception:
+            await _close_servers(started)
+            raise
+
+    async def stop(self) -> None:
+        """Close listeners, database pool and Redis client."""
+        await _close_servers(self.servers)
+        await self.database.close()
+        await self.redis.aclose()
+
+    async def serve(self) -> None:
+        """Start listeners and wait for SIGINT/SIGTERM before shutting down."""
+        await self.start()
+        try:
+            await _wait_for_shutdown()
+        finally:
+            await self.stop()
+
+
+async def _close_servers(servers: Sequence[GatewayServer]) -> None:
+    if not servers:
+        return
+    await asyncio.gather(
+        *(server.close() for server in servers),
+        return_exceptions=True,
+    )
+
+
+async def _wait_for_shutdown() -> None:
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    installed: list[signal.Signals] = []
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop.set)
+        except (NotImplementedError, RuntimeError):
+            continue
+        installed.append(sig)
+    try:
+        await stop.wait()
+    finally:
+        for sig in installed:
+            loop.remove_signal_handler(sig)
+
+
+async def run_gateway(settings: Settings) -> None:
+    """Create and serve the gateway application until shutdown is requested."""
+    application = await GatewayApplication.create(settings)
+    await application.serve()
+
+
+def main() -> None:
+    """Process entrypoint for the protocol gateway."""
+    settings = get_settings()
+    logging.basicConfig(
+        level=settings.log_level.upper(),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    asyncio.run(run_gateway(settings))
+
+
+if __name__ == "__main__":
+    main()

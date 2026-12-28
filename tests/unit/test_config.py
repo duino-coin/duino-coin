@@ -5,7 +5,7 @@ from collections.abc import Iterator
 import pytest
 from pydantic import ValidationError
 
-from duco_server.config import Settings, get_settings
+from duco_server.config import Settings, get_settings, parse_ports
 
 
 @pytest.fixture(autouse=True)
@@ -63,4 +63,42 @@ def test_database_url_without_password_is_rejected(
     monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
     monkeypatch.setenv("HMAC_SECRET", "super-secret")
     with pytest.raises(ValidationError, match="non-empty database password"):
+        Settings(_env_file=None)
+
+
+def test_parse_ports_supports_ranges_lists_and_whitespace() -> None:
+    assert parse_ports("2806-2808") == (2806, 2807, 2808)
+    assert parse_ports(" 2806, 2809 ") == (2806, 2809)
+    assert parse_ports("2806-2807,2810") == (2806, 2807, 2810)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "",
+        " ",
+        "2806,",
+        "2806,,2807",
+        "abc",
+        "0",
+        "65536",
+        "-1",
+        "2808-2806",
+        "2806-abc",
+        "2806-2807-2808",
+        "2806,2806",
+        "2806-2806,2806",
+    ],
+)
+def test_parse_ports_rejects_invalid_specs(spec: str) -> None:
+    with pytest.raises(ValueError, match=r"PORTS|port"):
+        parse_ports(spec)
+
+
+def test_settings_rejects_invalid_ports(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://duco:duco@localhost:5432/duco")
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+    monkeypatch.setenv("HMAC_SECRET", "super-secret")
+    monkeypatch.setenv("PORTS", "99999")
+    with pytest.raises(ValidationError, match="port"):
         Settings(_env_file=None)

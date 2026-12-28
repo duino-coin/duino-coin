@@ -176,7 +176,7 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 | `DATABASE_URL` | `postgresql://duco:...@postgres:5432/duco` |
 | `REDIS_URL` | `redis://redis:6379/0` |
 | `SERVER_VER` | Version announced to clients |
-| `PORTS` | Protocol ports (`2806-2815`) |
+| `PORTS` | Protocol ports (`2806-2815`); comma-separated ports and inclusive ranges are validated and parsed by `parse_ports` |
 | `HMAC_SECRET` | Pool payload signing key |
 | `SMTP_*`, `DUCO_EMAIL`, `DUCO_EMAIL_PASS` | Outgoing mail |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | OAuth if needed |
@@ -185,7 +185,14 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 No secret has a default value; `.env` is local only, ignored by git and `600` permissions.
 `DATABASE_URL` must contain a non-empty password: settings loading and migrations fail fast
 otherwise, and Docker Compose refuses to start PostgreSQL when `POSTGRES_PASSWORD` is unset
-or empty.
+or empty. Invalid `PORTS` specs fail during settings validation.
+
+`main.py` is the gateway process entrypoint (`python -m duco_server.main`):
+`GatewayApplication.create` connects PostgreSQL and Redis, builds the repository, session,
+rate-limit, cache and handlers graph once, and creates one `GatewayServer` per configured
+port sharing the same handlers and Redis limiters. `start` rolls back already-started
+listeners on failure; `serve` waits for `SIGINT`/`SIGTERM` and then closes listeners,
+drains active connections, and closes the database pool and Redis client.
 
 ---
 

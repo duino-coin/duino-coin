@@ -15,6 +15,43 @@ def validate_database_url_password(url: str) -> str:
     return url
 
 
+def parse_ports(spec: str) -> tuple[int, ...]:
+    """Parse a comma-separated list of ports and inclusive port ranges."""
+    if not spec or not spec.strip():
+        raise ValueError("PORTS must not be empty")
+    ports: list[int] = []
+    seen: set[int] = set()
+    for raw_part in spec.split(","):
+        part = raw_part.strip()
+        if not part:
+            raise ValueError("PORTS contains an empty entry")
+        if "-" in part:
+            start_text, separator, end_text = part.partition("-")
+            if not separator or "-" in end_text:
+                raise ValueError(f"invalid port range: {part}")
+            try:
+                start = int(start_text)
+                end = int(end_text)
+            except ValueError as exc:
+                raise ValueError(f"invalid port range: {part}") from exc
+            if start > end:
+                raise ValueError(f"invalid port range: {part}")
+            values = range(start, end + 1)
+        else:
+            try:
+                values = range(int(part), int(part) + 1)
+            except ValueError as exc:
+                raise ValueError(f"invalid port: {part}") from exc
+        for port in values:
+            if not 1 <= port <= 65535:
+                raise ValueError(f"port out of range: {port}")
+            if port in seen:
+                raise ValueError(f"duplicate port: {port}")
+            seen.add(port)
+            ports.append(port)
+    return tuple(ports)
+
+
 class Settings(BaseSettings):
     """Validated runtime settings for the gateway and workers."""
 
@@ -43,6 +80,12 @@ class Settings(BaseSettings):
     @classmethod
     def _database_url_has_password(cls, value: str) -> str:
         return validate_database_url_password(value)
+
+    @field_validator("ports")
+    @classmethod
+    def _ports_are_valid(cls, value: str) -> str:
+        parse_ports(value)
+        return value
 
 
 @lru_cache
