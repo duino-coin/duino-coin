@@ -50,6 +50,7 @@ def test_admin_settings_only_require_database_and_redis(
     settings = AdminSettings(_env_file=None)
     assert settings.database_url == "postgresql://duco:duco@localhost:5432/duco"
     assert settings.redis_url == "redis://localhost:6379/0"
+    assert settings.tronscan_api_key is None
 
     cached = get_admin_settings()
     assert cached is get_admin_settings()

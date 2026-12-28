@@ -33,6 +33,15 @@ Run the TUI tests without PostgreSQL/Redis using fakes:
 uv run pytest tests/unit/test_admin_tui.py -q
 ```
 
+## Price worker
+
+Fetch current DUCO prices once or continuously using the same `DATABASE_URL`/`REDIS_URL`:
+
+```bash
+python -m duco_server.workers.prices --once
+python -m duco_server.workers.prices --interval 300
+```
+
 The TUI shows live account/balance/ban/session data and pool sync telemetry, and can add
 or remove pools from the live pool list. Banning or disconnecting a user revokes its
 indexed Redis sessions so the running gateway enforces the change immediately.

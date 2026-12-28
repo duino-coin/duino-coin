@@ -224,6 +224,9 @@ Pure, testable logic with no network, Redis or SQL dependencies:
   (`DELETE ... RETURNING identifier`) and `list_pools` (explicit columns for admin
   inspection). Pool hosts are stored verbatim in `pools.host`; `pools.ip` is populated
   only when the host parses as an IP address.
+  `prices.py` provides `upsert_prices` for `price_history`: one transaction per fetch
+  cycle, `INSERT ... ON CONFLICT (asset, day) DO UPDATE`, with finite non-negative
+  `NUMERIC(30,10)` prices and explicit asset/day validation.
 - `mailer.py`: queued email delivery, templates loaded once, credentials from the
   environment.
 
@@ -233,7 +236,7 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 
 | Worker | Purpose |
 |---|---|
-| `prices.py` | Fetch prices every 5 min with `httpx` (timeouts, `asyncio.gather`, backoff); insert into `price_history` |
+| `prices.py` | `DucoPriceFetcher` fetches DUCO exchange rates + CoinGecko prices concurrently with `httpx` (timeout 15 s), optionally Magi statistics and TronScan SunSwap balances (`TRONSCAN_API_KEY` header), and an optional legacy `chain_prices.json`; `PriceWorker.run_once` upserts the UTC day into `price_history`, and `run_forever` repeats every 5 min. CLI: `python -m duco_server.workers.prices [--once] [--interval SECONDS] [--chain-prices PATH]` |
 | `miner_registry.py` | Maintain active miners in Redis/`miner_sessions` with TTL; expire zombies |
 | `exporter.py` | Materialize SQLite/JSON read-models for the REST API |
 | `backups.py` | Run `pgbackrest`/`wal-g` PITR backups |
@@ -255,6 +258,7 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 | `HMAC_SECRET` | Pool payload signing key |
 | `POOL_PASSWORD` | Optional shared secret for `PoolLoginAdd`/`PoolLoginRemove`; pool list management is disabled when unset |
 | `ADMIN_PASSWORD` | Optional shared secret for `DISC`; admin disconnects are disabled when unset |
+| `TRONSCAN_API_KEY` | Optional TronScan pro API header for the price worker |
 | `SMTP_*`, `DUCO_EMAIL`, `DUCO_EMAIL_PASS` | Outgoing mail |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | OAuth if needed |
 | `LOG_LEVEL` | Log level |
@@ -413,9 +417,16 @@ client ──CHGP,old,new (session)──▶ gateway
 
 ### 4.8 Prices
 
-- `prices.py` worker every 5 min: `httpx.AsyncClient` with timeouts, concurrent fetch via
-  `asyncio.gather(..., return_exceptions=True)`, exponential backoff, no infinite loops.
-- Stores in `price_history` with `ON CONFLICT DO NOTHING` and refreshes Redis.
+- `prices.py` worker fetches exchange rates and CoinGecko USD prices concurrently with
+  `httpx.AsyncClient` (15 s timeout). Required-source failures skip the cycle without
+  writing; optional Magi/TronScan failures simply omit `xmg`/`sunswap`.
+- Prices are computed in `Decimal` and rounded to 8 decimals: `bch`, `trx`, `nano`,
+  `xmg`, optional `sunswap` from the TronScan pool ratio, optional `pancake`/`sushi`/
+  `ubeswap` from a legacy chain-prices JSON file, and `max` when above `0.001`.
+- `PriceRepository.upsert_prices` writes all assets for the current UTC day in one
+  transaction using `ON CONFLICT (asset, day) DO UPDATE` (idempotent re-runs).
+- `--once` performs one cycle; continuous mode repeats with `--interval` (default 300 s).
+  Redis refresh of derived read-models is handled by the exporter once implemented.
 
 ### 4.9 Admin disconnect (`DISC`)
 

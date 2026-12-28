@@ -121,6 +121,7 @@ class AdminSettings(BaseSettings):
 
     database_url: str
     redis_url: str
+    tronscan_api_key: SecretStr | None = None
 
     @field_validator("database_url")
     @classmethod
