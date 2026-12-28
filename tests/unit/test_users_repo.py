@@ -10,7 +10,12 @@ from typing import Any
 import pytest
 
 from duco_server.infra.db import Database
-from duco_server.infra.repos.users import CreateUserOutcome, UserAuthRecord, UserRepository
+from duco_server.infra.repos.users import (
+    CreateUserOutcome,
+    UserAdminRecord,
+    UserAuthRecord,
+    UserRepository,
+)
 
 
 class FakeTransaction:
@@ -144,6 +149,39 @@ async def test_user_exists_queries_exists() -> None:
 
     connection.fetchval_result = False
     assert await repository.user_exists("missing") is False
+
+
+async def test_get_admin_record_maps_columns_without_credentials() -> None:
+    repository, connection, pool = _repository()
+    connection.row = {
+        "username": "alice",
+        "balance": Decimal("12.5000000000"),
+        "ban": 1,
+        "ban_reason": "multi-account",
+        "version": 4,
+    }
+
+    record = await repository.get_admin_record("alice")
+
+    assert record == UserAdminRecord(
+        username="alice",
+        balance=Decimal("12.5"),
+        ban=1,
+        ban_reason="multi-account",
+        version=4,
+    )
+    assert pool.acquire_count == 1
+    kind, query, args = connection.calls[0]
+    assert kind == "fetchrow"
+    assert query == (
+        "SELECT username, balance, ban, ban_reason, version FROM users WHERE username = $1"
+    )
+    assert args == ("alice",)
+
+
+async def test_get_admin_record_returns_none_for_missing_user() -> None:
+    repository, _, _ = _repository()
+    assert await repository.get_admin_record("missing") is None
 
 
 async def test_get_balance_returns_numeric_or_none() -> None:

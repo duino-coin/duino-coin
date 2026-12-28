@@ -24,6 +24,10 @@ class FakeRedis:
         self.calls.append(("get", key))
         return self.values.get(key)
 
+    async def scard(self, key: str) -> int:
+        self.calls.append(("scard", key))
+        return len(self.sets.get(key, set()))
+
     async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> int:
         self.calls.append(("eval", script, numkeys, keys_and_args))
         if "SADD" in script:
@@ -66,10 +70,14 @@ class FakeRedis:
 
 
 class BrokenRedis:
-    """Redis fake returning an unexpected script response."""
+    """Redis fake returning unexpected script/count responses."""
 
     async def eval(self, script: str, numkeys: int, *keys_and_args: Any) -> object:
         del script, numkeys, keys_and_args
+        return "unexpected"
+
+    async def scard(self, key: str) -> object:
+        del key
         return "unexpected"
 
 
@@ -138,7 +146,26 @@ async def test_empty_token_and_username_skip_redis(fake_redis: FakeRedis) -> Non
     assert await store.get("") is None
     assert await store.revoke("") is False
     assert await store.revoke_user_sessions("") == 0
+    assert await store.count_user_sessions("") == 0
     assert fake_redis.calls == []
+
+
+async def test_count_user_sessions_reads_index_cardinality(
+    fake_redis: FakeRedis,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tokens = iter(["one", "two"])
+    monkeypatch.setattr(
+        "duco_server.gateway.sessions.secrets.token_urlsafe",
+        lambda size: next(tokens),
+    )
+    store = SessionStore(fake_redis)  # type: ignore[arg-type]
+    await store.create("alice")
+    await store.create("alice")
+
+    assert await store.count_user_sessions("alice") == 2
+    assert await store.count_user_sessions("bob") == 0
+    assert ("scard", "session:user:alice") in fake_redis.calls
 
 
 async def test_collision_retries_with_new_token(
@@ -205,3 +232,5 @@ async def test_unexpected_script_responses_raise() -> None:
         await store.revoke("token")
     with pytest.raises(RuntimeError, match="user session revoke"):
         await store.revoke_user_sessions("alice")
+    with pytest.raises(RuntimeError, match="session count"):
+        await store.count_user_sessions("alice")

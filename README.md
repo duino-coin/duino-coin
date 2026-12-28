@@ -11,6 +11,22 @@ This branch of the Duino-Coin repository contains the source code of the master-
 ## Documentation
 Architecture and improvements are documented in [doc/ARCHITECTURE.md](doc/ARCHITECTURE.md).
 
+## Administration
+
+The admin CLI and Textual TUI use the same `DATABASE_URL` and `REDIS_URL` as the gateway:
+
+```bash
+python -m duco_server.workers.admin balance alice
+python -m duco_server.workers.admin ban alice --reason "multi-account" --actor mod
+python -m duco_server.workers.admin unban alice --actor mod
+python -m duco_server.workers.admin pools
+python -m duco_server.workers.admin_tui --refresh-interval 5
+```
+
+The TUI shows live account/balance/ban/session data and pool sync telemetry. Banning or
+disconnecting a user revokes its indexed Redis sessions so the running gateway enforces
+the change immediately.
+
 ## Contributing
 Contributions are welcome! If you'd like to help improve Duino-Coin, please check out our [Contribution Guide](CONTRIBUTING.md).
 

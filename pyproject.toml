@@ -13,6 +13,7 @@ dependencies = [
     "pydantic-settings>=2.16.4",
     "redis>=8.2.1",
     "sqlalchemy[asyncio]>=2.1.10",
+    "textual>=8.2.8",
 ]
 
 [build-system]

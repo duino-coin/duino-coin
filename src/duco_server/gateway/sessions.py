@@ -133,3 +133,12 @@ class SessionStore:
         if not isinstance(raw_result, int):
             raise RuntimeError("unexpected user session revoke script response")
         return raw_result
+
+    async def count_user_sessions(self, username: str) -> int:
+        """Return how many session tokens are currently indexed for a username."""
+        if not username:
+            return 0
+        raw_result: object = await self._redis.scard(session_user_key(username))
+        if not isinstance(raw_result, int):
+            raise RuntimeError("unexpected user session count response")
+        return raw_result

@@ -240,6 +240,7 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 | `promo.py` | Promotional emails through a rate-limited queue |
 | `alts.py` | Alt-account checks asynchronously/queued |
 | `admin.py` | Admin CLI (`python -m duco_server.workers.admin`, stdlib `argparse`) separated from the server process and authenticated by OS/env access: `balance`, `ban --reason`, `unban` and `pools`. Ban/unban update `users.ban`/`ban_reason`/`version` and insert an `audit_log` row with actor/details in one PostgreSQL transaction |
+| `admin_tui.py` | Textual admin TUI (`python -m duco_server.workers.admin_tui`) sharing `admin_service.py` with the CLI. Connects to the same PostgreSQL and Redis instances as the gateway: account lookup with live balance/ban/indexed-session count, ban/unban with immediate Redis session revocation, disconnect, pool table refreshed periodically from `pools` (shows `PoolSync` telemetry) and an activity log |
 
 ### 3.5 Configuration (`config.py`)
 
@@ -444,6 +445,25 @@ client ──DISC,user,secret──▶ gateway
 - `unban USERNAME [--actor ACTOR]`: resets `ban = 0`, `ban_reason = 'None'`, increments
   `version` and inserts an `unban` audit row.
 - `pools`: lists registered pools with host/IP/port/status/connections/flags.
+
+### 4.11 Admin TUI
+
+`python -m duco_server.workers.admin_tui [--refresh-interval SECONDS]` opens a
+Textual dashboard connected to the same PostgreSQL and Redis used by the gateway:
+
+- **Accounts**: load a username to display normalized balance, ban status/reason,
+  version and the current Redis-indexed session count. Banning first commits the user
+  update and `audit_log` entry, then revokes all indexed Redis sessions so live gateway
+  connections lose session-authenticated access immediately. Unban clears the flag;
+  Disconnect revokes indexed sessions without changing the ban flag.
+- **Pools**: `PoolsRepository.list_pools` reloads the pool table on demand and every
+  `--refresh-interval` seconds, showing `PoolLogin`/`PoolSync` status, host, port,
+  connections, flags and last sync time.
+- **Activity**: timestamped local log of loaded accounts, moderation actions, session
+  revocations and errors.
+- `--refresh-interval 0` disables periodic pool refresh. The TUI uses the same
+  `DATABASE_URL`/`REDIS_URL` settings as the gateway and requires Textual as a runtime
+  dependency.
 
 ---
 

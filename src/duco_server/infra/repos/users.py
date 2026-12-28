@@ -16,6 +16,17 @@ class UserAuthRecord:
     ban: int
 
 
+@dataclass(frozen=True, slots=True)
+class UserAdminRecord:
+    """Account state exposed to the admin CLI and TUI."""
+
+    username: str
+    balance: Decimal
+    ban: int
+    ban_reason: str
+    version: int
+
+
 class CreateUserOutcome(StrEnum):
     """Result of attempting to insert a new user account."""
 
@@ -119,6 +130,23 @@ class UserRepository:
         if balance is None:
             return None
         return Decimal(str(balance))
+
+    async def get_admin_record(self, username: str) -> UserAdminRecord | None:
+        """Fetch balance and moderation state without exposing credentials."""
+        async with self._database.acquire() as connection:
+            row = await connection.fetchrow(
+                "SELECT username, balance, ban, ban_reason, version FROM users WHERE username = $1",
+                username,
+            )
+        if row is None:
+            return None
+        return UserAdminRecord(
+            username=str(row["username"]),
+            balance=Decimal(str(row["balance"])),
+            ban=int(row["ban"]),
+            ban_reason=str(row["ban_reason"]),
+            version=int(row["version"]),
+        )
 
     async def set_ban(
         self,
