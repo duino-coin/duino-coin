@@ -323,6 +323,24 @@ These tables exist in the live SQLite files but were missing from revision `0001
 | `tempTokens.db :: tmpTokens` | `username, email, token, time` | `temporary_tokens` | `token` primary key; `time` → `created_at` |
 | `alt_addresses.sqlite :: unnamed` | `key, value` | `alt_addresses` | Key/value cache; `value` as `BYTEA` |
 
+### 5.5 Rig verification metadata (migration `0003_rig_verified_metadata`)
+
+Legacy `Users.rig_verified` is not a boolean. It stores the verification verdict plus an
+audit trail: `No` and `no` mean unverified (default), while admin actions write
+`yes@<unix_ts>@<admin>` or `no@<unix_ts>@<admin>`. Five rows use the older comma format
+`yes,<timestamp>,<admin>`. `Server.py` and `app.py` detect verification with
+`"yes" in rig_verified.lower()`, which is why the column remained `TEXT`.
+
+PostgreSQL keeps `rig_verified BOOLEAN` as the parsed state and adds:
+
+| Column | Type | Meaning |
+|---|---|---|
+| `rig_verified_at` | `TIMESTAMPTZ` | Timestamp embedded in the legacy value, if any |
+| `rig_verified_by` | `TEXT` | Admin/actor that verified or unverified the account |
+
+The ETL maps `yes...` → `TRUE`, `no...`/`No`/`NULL` → `FALSE`, and extracts the timestamp
+and actor from both `@` and comma formats.
+
 ---
 
 ## 6. REST API compatibility (`app.py`)
