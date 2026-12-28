@@ -192,7 +192,7 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 | `accounts.py` | Users, verification, password hashing, bans, trustscore. New passwords use Argon2id for both registration and password changes; legacy bcrypt hashes remain verifiable and are transparently rehashed to Argon2id on successful login. Usernames follow `^[A-Za-z0-9_-]{1,64}$`; emails are trimmed/lowercased; new passwords are limited to 1024 bytes |
 | `transactions.py` | Rewards, transfers, balances, history, idempotency. Transfer validation requires a positive finite amount representable as `NUMERIC(30,10)` (at most 20 integer digits and 10 fractional digits after trimming trailing fractional zeros), a valid recipient distinct from the sender and a single-line memo of at most 256 characters; `-` maps to `None` for legacy clients |
 | `mining.py` | Share validation and block generation (when `JOB` is enabled) |
-| `pools.py` | Pool registration/sync, payload and signature validation |
+| `pools.py` | Pool field validation used by admin tooling (`validate_pool_identifier`, `build_pool_registration_request`: identifier/name/host/port/flag constraints matching the protocol and schema); future pool sync/payload signature rules |
 
 ### 3.3 Infrastructure (`infra/`)
 
@@ -462,7 +462,9 @@ Textual dashboard connected to the same PostgreSQL and Redis used by the gateway
   Disconnect revokes indexed sessions without changing the ban flag.
 - **Pools**: `PoolsRepository.list_pools` reloads the pool table on demand and every
   `--refresh-interval` seconds, showing `PoolLogin`/`PoolSync` status, host, port,
-  connections, flags and last sync time.
+  connections, flags and last sync time. The form validates fields with `domain/pools.py`
+  and inserts via `PoolsRepository.add_pool`; removing the selected row calls
+  `remove_pool`, so the next `PoolSync` from that pool returns `NO,Identifier not found`.
 - **Activity**: timestamped local log of loaded accounts, moderation actions, session
   revocations and errors.
 - `--refresh-interval 0` disables periodic pool refresh. The TUI uses the same

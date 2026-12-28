@@ -5,9 +5,9 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from textual.widgets import DataTable, Input, Static
+from textual.widgets import Checkbox, DataTable, Input, Static, TabbedContent
 
-from duco_server.infra.repos.pools import PoolSummary
+from duco_server.infra.repos.pools import PoolRegistrationOutcome, PoolSummary
 from duco_server.infra.repos.users import UserAdminRecord
 from duco_server.workers.admin_service import AdminService
 from duco_server.workers.admin_tui import (
@@ -72,12 +72,58 @@ class FakeSessions:
 
 @dataclass
 class FakePools:
-    """Pools repository fake returning configured pool summaries."""
+    """Pools repository fake with mutable pool rows."""
 
-    summaries: tuple[PoolSummary, ...] = ()
+    summaries: list[PoolSummary] = field(default_factory=list)
+    add_calls: list[dict[str, Any]] = field(default_factory=list)
+    remove_calls: list[str] = field(default_factory=list)
 
     async def list_pools(self) -> tuple[PoolSummary, ...]:
-        return self.summaries
+        return tuple(self.summaries)
+
+    async def add_pool(
+        self,
+        *,
+        identifier: str,
+        name: str,
+        host: str,
+        port: int,
+        hidden: bool,
+    ) -> PoolRegistrationOutcome:
+        self.add_calls.append(
+            {
+                "identifier": identifier,
+                "name": name,
+                "host": host,
+                "port": port,
+                "hidden": hidden,
+            }
+        )
+        if any(pool.identifier == identifier for pool in self.summaries):
+            return PoolRegistrationOutcome.ALREADY_EXISTS
+        self.summaries.append(
+            PoolSummary(
+                identifier=identifier,
+                name=name,
+                host=host,
+                ip=None,
+                port=port,
+                status="False",
+                hidden=hidden,
+                cpu=None,
+                ram=None,
+                connections=0,
+                lastsync=None,
+                disabled=False,
+            )
+        )
+        return PoolRegistrationOutcome.CREATED
+
+    async def remove_pool(self, identifier: str) -> bool:
+        self.remove_calls.append(identifier)
+        before = len(self.summaries)
+        self.summaries = [pool for pool in self.summaries if pool.identifier != identifier]
+        return len(self.summaries) < before
 
 
 def _service(
@@ -99,7 +145,7 @@ def _service(
     )
     session_store = sessions or FakeSessions(counts={"alice": 2})
     pool_repo = pools or FakePools(
-        summaries=(
+        summaries=[
             PoolSummary(
                 identifier="pool-1",
                 name="Pool One",
@@ -114,7 +160,7 @@ def _service(
                 lastsync=None,
                 disabled=False,
             ),
-        )
+        ]
     )
     service = AdminService(
         users=user_repo,  # type: ignore[arg-type]
@@ -201,6 +247,48 @@ async def test_tui_unban_and_missing_user_flow() -> None:
         await pilot.pause()
         assert users.ban_calls[-1]["banned"] is False
         assert "Status: active" in str(app.query_one("#account-summary", Static).content)
+
+
+async def test_tui_adds_and_removes_pools() -> None:
+    service, _, _ = _service()
+    pools = service._pools  # type: ignore[attr-defined]
+    app = AdminTuiApp(service, refresh_interval=0)
+
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.query_one(TabbedContent).active = "pools-tab"
+        await pilot.pause()
+
+        app.query_one("#pool-id-input", Input).value = "pool-2"
+        app.query_one("#pool-name-input", Input).value = "Pool Two"
+        app.query_one("#pool-host-input", Input).value = "127.0.0.1"
+        app.query_one("#pool-port-input", Input).value = "2812"
+        app.query_one("#pool-hidden", Checkbox).value = True
+        await pilot.click("#add-pool")
+        await pilot.pause()
+
+        assert pools.add_calls == [
+            {
+                "identifier": "pool-2",
+                "name": "Pool Two",
+                "host": "127.0.0.1",
+                "port": 2812,
+                "hidden": True,
+            }
+        ]
+        table = app.query_one("#pools-table", DataTable)
+        assert table.row_count == 2
+
+        app.query_one("#pool-port-input", Input).value = "not-a-port"
+        await pilot.click("#add-pool")
+        await pilot.pause()
+        assert len(pools.add_calls) == 1
+
+        table.cursor_coordinate = (0, 0)
+        await pilot.click("#remove-pool")
+        await pilot.pause()
+        assert pools.remove_calls == ["pool-1"]
+        assert table.row_count == 1
 
 
 async def test_tui_validation_and_error_notifications(monkeypatch: Any) -> None:

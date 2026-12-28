@@ -33,9 +33,9 @@ Run the TUI tests without PostgreSQL/Redis using fakes:
 uv run pytest tests/unit/test_admin_tui.py -q
 ```
 
-The TUI shows live account/balance/ban/session data and pool sync telemetry. Banning or
-disconnecting a user revokes its indexed Redis sessions so the running gateway enforces
-the change immediately.
+The TUI shows live account/balance/ban/session data and pool sync telemetry, and can add
+or remove pools from the live pool list. Banning or disconnecting a user revokes its
+indexed Redis sessions so the running gateway enforces the change immediately.
 
 ## Contributing
 Contributions are welcome! If you'd like to help improve Duino-Coin, please check out our [Contribution Guide](CONTRIBUTING.md).

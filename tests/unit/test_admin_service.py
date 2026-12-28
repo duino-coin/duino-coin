@@ -7,7 +7,8 @@ from typing import Any
 import pytest
 
 from duco_server.domain.accounts import InvalidUsernameError
-from duco_server.infra.repos.pools import PoolSummary
+from duco_server.domain.pools import InvalidPoolIdentifierError, InvalidPoolPortError
+from duco_server.infra.repos.pools import PoolRegistrationOutcome, PoolSummary
 from duco_server.infra.repos.users import UserAdminRecord
 from duco_server.workers.admin_service import (
     AccountOverview,
@@ -78,11 +79,39 @@ class FakePools:
     """Pools repository fake returning configured summaries."""
 
     summaries: tuple[PoolSummary, ...] = ()
+    add_outcome: PoolRegistrationOutcome = PoolRegistrationOutcome.CREATED
+    remove_result: bool = True
     list_calls: int = 0
+    add_calls: list[dict[str, Any]] = field(default_factory=list)
+    remove_calls: list[str] = field(default_factory=list)
 
     async def list_pools(self) -> tuple[PoolSummary, ...]:
         self.list_calls += 1
         return self.summaries
+
+    async def add_pool(
+        self,
+        *,
+        identifier: str,
+        name: str,
+        host: str,
+        port: int,
+        hidden: bool,
+    ) -> PoolRegistrationOutcome:
+        self.add_calls.append(
+            {
+                "identifier": identifier,
+                "name": name,
+                "host": host,
+                "port": port,
+                "hidden": hidden,
+            }
+        )
+        return self.add_outcome
+
+    async def remove_pool(self, identifier: str) -> bool:
+        self.remove_calls.append(identifier)
+        return self.remove_result
 
 
 def _service(
@@ -208,6 +237,49 @@ async def test_list_pools_delegates_to_repository() -> None:
 
     assert await service.list_pools() == ()
     assert pools.list_calls == 1
+
+
+async def test_add_pool_validates_and_delegates() -> None:
+    pools = FakePools()
+    service, _, _, _ = _service(pools=pools)
+
+    outcome = await service.add_pool(
+        identifier="pool-1",
+        name=" Pool One ",
+        host=" pool.example ",
+        port=2811,
+        hidden=True,
+    )
+
+    assert outcome is PoolRegistrationOutcome.CREATED
+    assert pools.add_calls == [
+        {
+            "identifier": "pool-1",
+            "name": "Pool One",
+            "host": "pool.example",
+            "port": 2811,
+            "hidden": True,
+        }
+    ]
+
+    with pytest.raises(InvalidPoolPortError):
+        await service.add_pool(
+            identifier="pool-2",
+            name="Pool Two",
+            host="pool.example",
+            port=0,
+        )
+
+
+async def test_remove_pool_validates_and_delegates() -> None:
+    pools = FakePools(remove_result=False)
+    service, _, _, _ = _service(pools=pools)
+
+    assert await service.remove_pool("pool-1") is False
+    assert pools.remove_calls == ["pool-1"]
+
+    with pytest.raises(InvalidPoolIdentifierError):
+        await service.remove_pool("bad id")
 
 
 @pytest.mark.parametrize(

@@ -13,6 +13,7 @@ from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widgets import (
     Button,
+    Checkbox,
     DataTable,
     Footer,
     Header,
@@ -27,7 +28,11 @@ from duco_server.config import get_admin_settings
 from duco_server.gateway.sessions import SessionStore
 from duco_server.infra.db import Database
 from duco_server.infra.redis import create_redis_client
-from duco_server.infra.repos.pools import PoolsRepository, PoolSummary
+from duco_server.infra.repos.pools import (
+    PoolRegistrationOutcome,
+    PoolsRepository,
+    PoolSummary,
+)
 from duco_server.infra.repos.users import UserRepository
 from duco_server.workers.admin_service import AdminService, format_amount
 
@@ -40,10 +45,10 @@ class AdminTuiApp(App[None]):
     TITLE = "Duino-Coin Admin"
     SUB_TITLE = "Live master-server administration"
     CSS = """
-    #account-lookup, #account-actions, #pools-actions {
+    #account-lookup, #account-actions, #pools-actions, #pool-form {
         height: auto;
     }
-    #username-input, #ban-reason {
+    #username-input, #ban-reason, #pool-form Input {
         width: 1fr;
     }
     #account-summary {
@@ -66,6 +71,7 @@ class AdminTuiApp(App[None]):
             raise ValueError("refresh interval must not be negative")
         self._service = service
         self._refresh_interval = refresh_interval
+        self._pool_identifiers: list[str] = []
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -85,8 +91,20 @@ class AdminTuiApp(App[None]):
                         variant="warning",
                     )
             with TabPane("Pools", id="pools-tab"), Vertical():
+                with Horizontal(id="pool-form"):
+                    yield Input(placeholder="Identifier", id="pool-id-input")
+                    yield Input(placeholder="Name", id="pool-name-input")
+                    yield Input(placeholder="Host", id="pool-host-input")
+                    yield Input(placeholder="Port", id="pool-port-input")
+                    yield Checkbox("Hidden", id="pool-hidden")
+                    yield Button("Add", id="add-pool", variant="primary")
                 with Horizontal(id="pools-actions"):
                     yield Button("Refresh", id="refresh-pools", variant="primary")
+                    yield Button(
+                        "Remove selected",
+                        id="remove-pool",
+                        variant="error",
+                    )
                 yield DataTable(id="pools-table")
             with TabPane("Activity", id="activity-tab"):
                 yield RichLog(id="activity-log")
@@ -123,6 +141,10 @@ class AdminTuiApp(App[None]):
             await self._disconnect_account()
         elif button_id == "refresh-pools":
             await self._refresh_pools()
+        elif button_id == "add-pool":
+            await self._add_pool()
+        elif button_id == "remove-pool":
+            await self._remove_pool()
 
     def _schedule_pools_refresh(self) -> None:
         self.run_worker(
@@ -221,9 +243,60 @@ class AdminTuiApp(App[None]):
             return
         table = self.query_one("#pools-table", DataTable)
         table.clear()
+        self._pool_identifiers = [pool.identifier for pool in summaries]
         for pool in summaries:
             table.add_row(*_pool_row(pool))
         table.refresh()
+
+    async def _add_pool(self) -> None:
+        identifier = self.query_one("#pool-id-input", Input).value.strip()
+        name = self.query_one("#pool-name-input", Input).value
+        host = self.query_one("#pool-host-input", Input).value
+        port_text = self.query_one("#pool-port-input", Input).value.strip()
+        hidden = self.query_one("#pool-hidden", Checkbox).value
+        try:
+            port = int(port_text)
+        except ValueError:
+            self.notify("Port must be an integer", severity="error")
+            return
+        try:
+            outcome = await self._service.add_pool(
+                identifier=identifier,
+                name=name,
+                host=host,
+                port=port,
+                hidden=hidden,
+            )
+        except Exception as exc:
+            self._report_error("Add pool", exc)
+            return
+        if outcome is PoolRegistrationOutcome.ALREADY_EXISTS:
+            self._write_activity(f"Add pool failed: identifier exists: {identifier}")
+            self.notify(f"Pool already exists: {identifier}", severity="error")
+            return
+        self._write_activity(f"Added pool {identifier}")
+        self.notify(f"Added pool {identifier}")
+        await self._refresh_pools()
+
+    async def _remove_pool(self) -> None:
+        table = self.query_one("#pools-table", DataTable)
+        row_index = table.cursor_row
+        if not self._pool_identifiers or not 0 <= row_index < len(self._pool_identifiers):
+            self.notify("Select a pool to remove", severity="warning")
+            return
+        identifier = self._pool_identifiers[row_index]
+        try:
+            removed = await self._service.remove_pool(identifier)
+        except Exception as exc:
+            self._report_error("Remove pool", exc)
+            return
+        if not removed:
+            self._write_activity(f"Remove pool failed: not found: {identifier}")
+            self.notify(f"Pool not found: {identifier}", severity="error")
+            return
+        self._write_activity(f"Removed pool {identifier}")
+        self.notify(f"Removed pool {identifier}")
+        await self._refresh_pools()
 
     def _username(self) -> str:
         return self.query_one("#username-input", Input).value.strip()

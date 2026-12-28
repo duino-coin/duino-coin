@@ -4,8 +4,16 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from duco_server.domain.accounts import validate_username
+from duco_server.domain.pools import (
+    build_pool_registration_request,
+    validate_pool_identifier,
+)
 from duco_server.gateway.sessions import SessionStore
-from duco_server.infra.repos.pools import PoolsRepository, PoolSummary
+from duco_server.infra.repos.pools import (
+    PoolRegistrationOutcome,
+    PoolsRepository,
+    PoolSummary,
+)
 from duco_server.infra.repos.users import UserAdminRecord, UserRepository
 
 
@@ -91,6 +99,36 @@ class AdminService:
     async def list_pools(self) -> tuple[PoolSummary, ...]:
         """Return current pool state from PostgreSQL."""
         return await self._pools.list_pools()
+
+    async def add_pool(
+        self,
+        *,
+        identifier: str,
+        name: str,
+        host: str,
+        port: int,
+        hidden: bool = False,
+    ) -> PoolRegistrationOutcome:
+        """Validate and register a pool in the live pool list."""
+        request = build_pool_registration_request(
+            identifier=identifier,
+            name=name,
+            host=host,
+            port=port,
+            hidden=hidden,
+        )
+        return await self._pools.add_pool(
+            identifier=request.identifier,
+            name=request.name,
+            host=request.host,
+            port=request.port,
+            hidden=request.hidden,
+        )
+
+    async def remove_pool(self, identifier: str) -> bool:
+        """Validate and delete a pool from the live pool list."""
+        validated = validate_pool_identifier(identifier)
+        return await self._pools.remove_pool(validated)
 
 
 def format_amount(value: Decimal) -> str:
