@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     redis_url: str
     hmac_secret: SecretStr
     pool_password: SecretStr | None = None
+    admin_password: SecretStr | None = None
     server_ver: str = "2.0.0"
     ports: str = "2806-2815"
     log_level: str = "INFO"
@@ -87,6 +88,13 @@ class Settings(BaseSettings):
     def _pool_password_not_empty(cls, value: SecretStr | None) -> SecretStr | None:
         if value is not None and not value.get_secret_value():
             raise ValueError("POOL_PASSWORD must not be empty")
+        return value
+
+    @field_validator("admin_password")
+    @classmethod
+    def _admin_password_not_empty(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and not value.get_secret_value():
+            raise ValueError("ADMIN_PASSWORD must not be empty")
         return value
 
     @field_validator("ports")

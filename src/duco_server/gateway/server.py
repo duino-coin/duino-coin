@@ -269,7 +269,11 @@ class GatewayServer:
         if isinstance(command, JobCommand):
             return _DispatchResult(response=UPDATE_MINER_RESPONSE)
         if isinstance(command, DisconnectCommand):
-            return _DispatchResult(response="NO,Incorrect password")
+            disconnect_result = await self._auth.handle_disconnect(
+                command,
+                ip_addr=ip_addr,
+            )
+            return _DispatchResult(response=disconnect_result.response)
         return _DispatchResult(response=UNSUPPORTED_COMMAND_RESPONSE)
 
     async def _revoke_session(self, token: str) -> None:

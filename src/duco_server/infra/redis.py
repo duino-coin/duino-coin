@@ -5,6 +5,7 @@ from typing import Final
 from redis.asyncio import Redis as AsyncRedis
 
 SESSION_PREFIX: Final = "session:"
+SESSION_USER_PREFIX: Final = "session:user:"
 RATE_LIMIT_PREFIX: Final = "rl:"
 BALANCE_PREFIX: Final = "balance:"
 MINER_PREFIX: Final = "miner:"
@@ -17,6 +18,11 @@ DEFAULT_HEALTH_CHECK_INTERVAL_SECONDS: Final = 30
 def session_key(token: str) -> str:
     """Build the Redis key for a session token."""
     return f"{SESSION_PREFIX}{token}"
+
+
+def session_user_key(username: str) -> str:
+    """Build the Redis set key indexing session tokens by username."""
+    return f"{SESSION_USER_PREFIX}{username}"
 
 
 def rate_limit_key(scope: str, identifier: str) -> str:

@@ -61,6 +61,7 @@ class GatewayApplication:
                 users=users,
                 sessions=sessions,
                 rate_limiter=rate_limiter,
+                admin_password=settings.admin_password,
             )
             accounts = AccountHandler(
                 users=users,

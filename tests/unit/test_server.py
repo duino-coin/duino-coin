@@ -15,8 +15,11 @@ from duco_server.gateway.handlers.accounts import (
     RegisterStatus,
 )
 from duco_server.gateway.handlers.auth import (
+    DISCONNECT_INVALID_AUTH_RESPONSE,
     LOGIN_INVALID_RESPONSE,
     LOGIN_OK_RESPONSE,
+    DisconnectResult,
+    DisconnectStatus,
     LoginResult,
     LoginStatus,
 )
@@ -29,6 +32,7 @@ from duco_server.gateway.handlers.transfers import SendResult, SendStatus
 from duco_server.gateway.protocol import (
     BalanceCommand,
     ChangePasswordCommand,
+    DisconnectCommand,
     LoginCommand,
     PoolLoginAddCommand,
     PoolLoginAddPayload,
@@ -58,6 +62,8 @@ class FakeAuth:
     login_delay: float = 0.0
     fail_login: bool = False
     login_calls: list[tuple[str, str, str]] = field(default_factory=list)
+    disconnect_calls: list[tuple[DisconnectCommand, str]] = field(default_factory=list)
+    admin_secret: str = "admin-secret"
     revoked: list[str] = field(default_factory=list)
     revoke_error: bool = False
 
@@ -81,6 +87,24 @@ class FakeAuth:
             status=LoginStatus.OK,
             response=LOGIN_OK_RESPONSE,
             token=self.tokens.pop(0),
+        )
+
+    async def handle_disconnect(
+        self,
+        command: DisconnectCommand,
+        *,
+        ip_addr: str,
+    ) -> DisconnectResult:
+        self.disconnect_calls.append((command, ip_addr))
+        if command.password != self.admin_secret:
+            return DisconnectResult(
+                status=DisconnectStatus.INVALID_AUTH,
+                response=DISCONNECT_INVALID_AUTH_RESPONSE,
+            )
+        return DisconnectResult(
+            status=DisconnectStatus.OK,
+            response=f"OK,Added {command.username} to disconnect list",
+            revoked_sessions=2,
         )
 
     async def revoke_session(self, token: str) -> bool:
@@ -520,6 +544,23 @@ async def test_pool_management_commands_are_dispatched() -> None:
         )
     ]
     assert pools.remove_calls == [PoolLoginRemoveCommand(password="secret", identifier="pool-1")]
+
+
+async def test_disconnect_command_is_dispatched_with_peer_ip() -> None:
+    auth = FakeAuth(admin_secret="admin-secret")
+    reader = FakeReader([b"DISC,alice,admin-secret\n"])
+    writer = FakeWriter()
+    server, _, _, _ = _make_server(auth=auth)
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == ["OK,Added alice to disconnect list"]
+    assert auth.disconnect_calls == [
+        (
+            DisconnectCommand(username="alice", password="admin-secret"),
+            "127.0.0.1",
+        )
+    ]
 
 
 async def test_registration_and_password_change_commands_are_dispatched() -> None:

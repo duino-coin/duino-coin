@@ -1,4 +1,4 @@
-"""Redis-backed session tokens with TTL."""
+"""Redis-backed session tokens with TTL and per-user session index."""
 
 import secrets
 from dataclasses import dataclass
@@ -6,11 +6,48 @@ from typing import Final
 
 from redis.asyncio import Redis as AsyncRedis
 
-from duco_server.infra.redis import session_key
+from duco_server.infra.redis import (
+    SESSION_PREFIX,
+    SESSION_USER_PREFIX,
+    session_key,
+    session_user_key,
+)
 
 DEFAULT_SESSION_TTL_SECONDS: Final = 24 * 60 * 60
 TOKEN_BYTES: Final = 32
 MAX_TOKEN_ATTEMPTS: Final = 3
+
+_CREATE_SESSION_SCRIPT: Final = """
+local created = redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2], "NX")
+if not created then
+    return 0
+end
+redis.call("SADD", KEYS[2], ARGV[3])
+redis.call("EXPIRE", KEYS[2], ARGV[2])
+return 1
+"""
+
+_REVOKE_SESSION_SCRIPT: Final = """
+local username = redis.call("GET", KEYS[1])
+if not username then
+    return 0
+end
+redis.call("DEL", KEYS[1])
+redis.call("SREM", ARGV[1] .. username, ARGV[2])
+return 1
+"""
+
+_REVOKE_USER_SESSIONS_SCRIPT: Final = """
+local tokens = redis.call("SMEMBERS", KEYS[1])
+local removed = 0
+for _, token in ipairs(tokens) do
+    if redis.call("DEL", ARGV[1] .. token) == 1 then
+        removed = removed + 1
+    end
+end
+redis.call("DEL", KEYS[1])
+return removed
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,7 +58,7 @@ class Session:
 
 
 class SessionStore:
-    """Create, resolve and revoke random session tokens in Redis."""
+    """Create, resolve, revoke and invalidate random session tokens in Redis."""
 
     def __init__(
         self,
@@ -35,19 +72,24 @@ class SessionStore:
         self._ttl_seconds = ttl_seconds
 
     async def create(self, username: str) -> str:
-        """Create a new session token for a username."""
+        """Create a new session token and index it under the username."""
         if not username:
             raise ValueError("username must not be empty")
 
         for _ in range(MAX_TOKEN_ATTEMPTS):
             token = secrets.token_urlsafe(TOKEN_BYTES)
-            stored = await self._redis.set(
+            raw_result: object = await self._redis.eval(
+                _CREATE_SESSION_SCRIPT,
+                2,
                 session_key(token),
+                session_user_key(username),
                 username,
-                ex=self._ttl_seconds,
-                nx=True,
+                str(self._ttl_seconds),
+                token,
             )
-            if stored:
+            if not isinstance(raw_result, int):
+                raise RuntimeError("unexpected session create script response")
+            if raw_result == 1:
                 return token
 
         raise RuntimeError("unable to allocate a unique session token")
@@ -64,8 +106,30 @@ class SessionStore:
         return Session(username=username)
 
     async def revoke(self, token: str) -> bool:
-        """Delete a session token, returning whether it existed."""
+        """Delete a session token and remove it from the username index."""
         if not token:
             return False
-        deleted = await self._redis.delete(session_key(token))
-        return bool(deleted)
+        raw_result: object = await self._redis.eval(
+            _REVOKE_SESSION_SCRIPT,
+            1,
+            session_key(token),
+            SESSION_USER_PREFIX,
+            token,
+        )
+        if not isinstance(raw_result, int):
+            raise RuntimeError("unexpected session revoke script response")
+        return bool(raw_result)
+
+    async def revoke_user_sessions(self, username: str) -> int:
+        """Atomically delete every active session token indexed for a username."""
+        if not username:
+            return 0
+        raw_result: object = await self._redis.eval(
+            _REVOKE_USER_SESSIONS_SCRIPT,
+            1,
+            session_user_key(username),
+            SESSION_PREFIX,
+        )
+        if not isinstance(raw_result, int):
+            raise RuntimeError("unexpected user session revoke script response")
+        return raw_result

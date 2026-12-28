@@ -24,6 +24,7 @@ def test_settings_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.redis_url == "redis://localhost:6379/0"
     assert settings.hmac_secret.get_secret_value() == "super-secret"
     assert settings.pool_password is None
+    assert settings.admin_password is None
     assert settings.server_ver == "2.0.0"
     assert settings.ports == "2806-2815"
     assert settings.log_level == "INFO"
@@ -115,6 +116,28 @@ def test_settings_rejects_empty_pool_management_secret(
     monkeypatch.setenv("HMAC_SECRET", "super-secret")
     monkeypatch.setenv("POOL_PASSWORD", "")
     with pytest.raises(ValidationError, match="POOL_PASSWORD"):
+        Settings(_env_file=None)
+
+
+def test_settings_reads_admin_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://duco:duco@localhost:5432/duco")
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+    monkeypatch.setenv("HMAC_SECRET", "super-secret")
+    monkeypatch.setenv("ADMIN_PASSWORD", "admin-secret")
+    settings = Settings(_env_file=None)
+    assert settings.admin_password is not None
+    assert settings.admin_password.get_secret_value() == "admin-secret"
+    assert "admin-secret" not in repr(settings)
+
+
+def test_settings_rejects_empty_admin_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://duco:duco@localhost:5432/duco")
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+    monkeypatch.setenv("HMAC_SECRET", "super-secret")
+    monkeypatch.setenv("ADMIN_PASSWORD", "")
+    with pytest.raises(ValidationError, match="ADMIN_PASSWORD"):
         Settings(_env_file=None)
 
 

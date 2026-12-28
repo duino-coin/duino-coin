@@ -3,19 +3,24 @@
 from dataclasses import dataclass, field
 
 import bcrypt
+from pydantic import SecretStr
 
 from duco_server.domain.accounts import hash_password, verify_password
 from duco_server.gateway.handlers.auth import (
+    DISCONNECT_DISABLED_RESPONSE,
+    DISCONNECT_INVALID_AUTH_RESPONSE,
     LOGIN_BANNED_RESPONSE,
     LOGIN_INVALID_RESPONSE,
     LOGIN_OK_RESPONSE,
     LOGIN_RATE_LIMITED_RESPONSE,
     LOGIN_UNKNOWN_USER_RESPONSE,
     AuthHandler,
+    DisconnectResult,
+    DisconnectStatus,
     LoginResult,
     LoginStatus,
 )
-from duco_server.gateway.protocol import LoginCommand
+from duco_server.gateway.protocol import DisconnectCommand, LoginCommand
 from duco_server.gateway.ratelimit import RateLimitResult
 from duco_server.infra.repos.users import UserAuthRecord
 
@@ -60,6 +65,8 @@ class FakeSessions:
 
     created: list[str] = field(default_factory=list)
     revoked: list[str] = field(default_factory=list)
+    revoked_users: list[str] = field(default_factory=list)
+    revoke_user_count: int = 2
 
     async def create(self, username: str) -> str:
         self.created.append(username)
@@ -68,6 +75,10 @@ class FakeSessions:
     async def revoke(self, token: str) -> bool:
         self.revoked.append(token)
         return True
+
+    async def revoke_user_sessions(self, username: str) -> int:
+        self.revoked_users.append(username)
+        return self.revoke_user_count
 
 
 @dataclass
@@ -99,6 +110,7 @@ def _handler(
     users: FakeUsers,
     sessions: FakeSessions | None = None,
     rate_limiter: FakeRateLimiter | None = None,
+    admin_password: str | None = None,
 ) -> tuple[AuthHandler, FakeSessions, FakeRateLimiter]:
     session_store = sessions or FakeSessions()
     limiter = rate_limiter or FakeRateLimiter()
@@ -106,6 +118,7 @@ def _handler(
         users=users,  # type: ignore[arg-type]
         sessions=session_store,  # type: ignore[arg-type]
         rate_limiter=limiter,  # type: ignore[arg-type]
+        admin_password=SecretStr(admin_password) if admin_password is not None else None,
     )
     return handler, session_store, limiter
 
@@ -266,3 +279,73 @@ async def test_revoke_session_delegates_to_session_store() -> None:
 
     assert await handler.revoke_session("token-alice") is True
     assert sessions.revoked == ["token-alice"]
+
+
+async def test_disconnect_is_disabled_without_admin_secret() -> None:
+    handler, sessions, limiter = _handler(users=FakeUsers())
+    command = DisconnectCommand(username="alice", password="admin-secret")
+
+    result = await handler.handle_disconnect(command, ip_addr="127.0.0.1")
+
+    assert result == DisconnectResult(
+        status=DisconnectStatus.DISABLED,
+        response=DISCONNECT_DISABLED_RESPONSE,
+    )
+    assert bool(result) is False
+    assert limiter.ip_checks == []
+    assert sessions.revoked_users == []
+
+
+async def test_disconnect_rejects_wrong_admin_secret() -> None:
+    handler, sessions, limiter = _handler(
+        users=FakeUsers(),
+        admin_password="admin-secret",
+    )
+    command = DisconnectCommand(username="alice", password="wrong")
+
+    result = await handler.handle_disconnect(command, ip_addr="127.0.0.1")
+
+    assert result == DisconnectResult(
+        status=DisconnectStatus.INVALID_AUTH,
+        response=DISCONNECT_INVALID_AUTH_RESPONSE,
+    )
+    assert limiter.ip_checks == ["127.0.0.1"]
+    assert sessions.revoked_users == []
+
+
+async def test_disconnect_is_rate_limited_before_secret_check() -> None:
+    limiter = FakeRateLimiter(ip_results=[RateLimitResult(False, 0, 5)])
+    handler, sessions, _ = _handler(
+        users=FakeUsers(),
+        rate_limiter=limiter,
+        admin_password="admin-secret",
+    )
+    command = DisconnectCommand(username="alice", password="wrong")
+
+    result = await handler.handle_disconnect(command, ip_addr="127.0.0.1")
+
+    assert result.status is DisconnectStatus.RATE_LIMITED
+    assert result.response == LOGIN_RATE_LIMITED_RESPONSE
+    assert result.retry_after_seconds == 5
+    assert sessions.revoked_users == []
+
+
+async def test_disconnect_revokes_all_user_sessions() -> None:
+    sessions = FakeSessions(revoke_user_count=3)
+    handler, _, limiter = _handler(
+        users=FakeUsers(),
+        sessions=sessions,
+        admin_password="admin-secret",
+    )
+    command = DisconnectCommand(username="alice", password="admin-secret")
+
+    result = await handler.handle_disconnect(command, ip_addr="127.0.0.1")
+
+    assert result == DisconnectResult(
+        status=DisconnectStatus.OK,
+        response="OK,Added alice to disconnect list",
+        revoked_sessions=3,
+    )
+    assert bool(result) is True
+    assert limiter.ip_checks == ["127.0.0.1"]
+    assert sessions.revoked_users == ["alice"]

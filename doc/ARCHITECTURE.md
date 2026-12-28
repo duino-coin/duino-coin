@@ -136,7 +136,12 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
     fail verification and returns the legacy mismatch response. After three lost races
     it returns mismatch without modifying the stored hash. Banned accounts are rejected
     after verification, and invalid new passwords return `NO,Invalid password`.
-  - `DISC`: authenticated admin only.
+  - `DISC`: `AuthHandler` requires the optional `ADMIN_PASSWORD` shared secret
+    (constant-time compare) and is disabled when unset. Requests are rate-limited per
+    IP; after authentication it atomically deletes every session token indexed for the
+    target username in Redis and returns the legacy
+    `OK,Added <user> to disconnect list` response. Wrong secrets return
+    `NO,Incorrect password` without touching sessions.
   - `PoolLogin`: `PoolHandler` rejects protocol versions below `0.3` with `LoginFailed`,
     refreshes an existing pool's `host`/`ip`/`port`, sets `status = 'True'` and resets
     `connections = 0` through `PoolsRepository.login_pool`, and returns legacy `LoginOK`
@@ -147,13 +152,15 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
     `NO,Identifier already exists`; remove deletes it and returns `DeletedOK` or
     `NO,Identifier not found`. Wrong secrets return `NO,Password Incorrect`.
   - `PoolSync`: not implemented yet; returns `NO,Unsupported command`.
-  - `JOB`, `DISC`: keep protocol-compatible responses so existing clients are not
-    broken (`BAD,Update your miner`, `NO,Incorrect password`); other unimplemented
-    commands return `NO,Unsupported command` instead of silently dropping the
-    connection.
+  - `JOB`: keeps the protocol-compatible `BAD,Update your miner` response so legacy
+    miners are redirected to current software; other unimplemented commands return
+    `NO,Unsupported command` instead of silently dropping the connection.
 - The gateway never touches storage directly; it calls the domain/repositories.
 - `sessions.py`: random token (`secrets.token_urlsafe(32)`), 24 h default TTL, stored in
-  Redis (`session:{token}`) with `SET NX EX`; collisions are retried up to 3 times.
+  Redis (`session:{token}`) with `SET NX EX`, plus a `session:user:{username}` set
+  indexing every active token for that user. Create, single-token revoke and
+  per-user revocation run as Lua scripts so token/index updates and mass invalidation
+  are atomic across gateway replicas; collisions are retried up to 3 times.
 - `ratelimit.py`: atomic Lua token bucket per IP (60 burst, 1 token/s) and per user
   (30 burst, 0.5 token/s), plus an atomic per-IP concurrent connection limit (20 default,
   24 h crash-cleanup TTL). Results expose `allowed`, `remaining` and `retry_after_seconds`.
@@ -235,16 +242,17 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 | `PORTS` | Protocol ports (`2806-2815`); comma-separated ports and inclusive ranges are validated and parsed by `parse_ports` |
 | `HMAC_SECRET` | Pool payload signing key |
 | `POOL_PASSWORD` | Optional shared secret for `PoolLoginAdd`/`PoolLoginRemove`; pool list management is disabled when unset |
+| `ADMIN_PASSWORD` | Optional shared secret for `DISC`; admin disconnects are disabled when unset |
 | `SMTP_*`, `DUCO_EMAIL`, `DUCO_EMAIL_PASS` | Outgoing mail |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | OAuth if needed |
 | `LOG_LEVEL` | Log level |
 
 No secret has a default value; `.env` is local only, ignored by git and `600` permissions.
-`POOL_PASSWORD` is optional, but if present it must be non-empty; leaving it unset disables
-the password-protected pool management commands. `DATABASE_URL` must contain a non-empty
-password: settings loading and migrations fail fast otherwise, and Docker Compose refuses
-to start PostgreSQL when `POSTGRES_PASSWORD` is unset or empty. Invalid `PORTS` specs fail
-during settings validation.
+`POOL_PASSWORD` and `ADMIN_PASSWORD` are optional, but if present they must be non-empty;
+leaving them unset disables the corresponding password-protected management commands.
+`DATABASE_URL` must contain a non-empty password: settings loading and migrations fail fast
+otherwise, and Docker Compose refuses to start PostgreSQL when `POSTGRES_PASSWORD` is unset
+or empty. Invalid `PORTS` specs fail during settings validation.
 
 `main.py` is the gateway process entrypoint (`python -m duco_server.main`):
 `GatewayApplication.create` connects PostgreSQL and Redis, builds the repository, session,
@@ -384,6 +392,25 @@ client ──CHGP,old,new (session)──▶ gateway
 - `prices.py` worker every 5 min: `httpx.AsyncClient` with timeouts, concurrent fetch via
   `asyncio.gather(..., return_exceptions=True)`, exponential backoff, no infinite loops.
 - Stores in `price_history` with `ON CONFLICT DO NOTHING` and refreshes Redis.
+
+### 4.9 Admin disconnect (`DISC`)
+
+```
+client ──DISC,user,secret──▶ gateway
+  gateway ──ADMIN_PASSWORD configured?──▶ disabled response if unset
+  gateway ──rate-limit(ip) Redis──▶ allow?
+  gateway ──constant-time secret compare──▶ valid?
+  gateway ──Lua: SMEMBERS session:user:user + DEL tokens──▶ Redis
+  gateway ──OK,Added user to disconnect list──▶ client
+```
+
+1. If `ADMIN_PASSWORD` is unset, `DISC` returns `NO,Admin commands disabled`.
+2. Requests consume the per-IP token bucket before the secret comparison.
+3. A wrong secret returns `NO,Incorrect password` and leaves sessions untouched.
+4. A valid secret runs `SessionStore.revoke_user_sessions`, which atomically deletes
+   every token listed in `session:user:{username}` and the index itself. Existing
+   connections keep their socket open, but session-authenticated commands (`BALA`,
+   `SEND`, `CHGP`) fail because their token no longer resolves.
 
 ---
 

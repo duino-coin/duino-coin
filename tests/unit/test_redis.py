@@ -11,11 +11,13 @@ from duco_server.infra.redis import (
     miner_key,
     rate_limit_key,
     session_key,
+    session_user_key,
 )
 
 
 def test_key_namespaces() -> None:
     assert session_key("abc") == "session:abc"
+    assert session_user_key("alice") == "session:user:alice"
     assert rate_limit_key("ip", "127.0.0.1") == "rl:ip:127.0.0.1"
     assert rate_limit_key("user", "alice") == "rl:user:alice"
     assert balance_key("alice") == "balance:alice"
