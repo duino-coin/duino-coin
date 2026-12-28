@@ -210,35 +210,67 @@ username order to avoid deadlocks) or `UPDATE ... RETURNING`, atomic debit/credi
 
 ## 5. Data model (PostgreSQL 18)
 
+Every table from the SQLite files is mapped to PostgreSQL. The legacy layout is
+normalized where it stored multiple values or one table per asset; no domain data is
+dropped.
+
+### 5.1 SQLite → PostgreSQL mapping
+
+| SQLite database / table | Legacy columns | PostgreSQL table | Notes |
+|---|---|---|---|
+| `crypto_database.db :: Users` | `username, password, email, balance, created, rig_verified, last_seen, stake, warnings, ban_reason, ban, max_miners, reg_country, trustscore, miner_password` | `users` | `password` → `password_hash`; `created` → `created_at`; `last_seen` preserved as nullable `TIMESTAMPTZ`; adds `version` |
+| `transactions.db :: Transactions` | `id, timestamp, username, recipient, amount, hash, memo, ip_addr` | `transactions` | `timestamp` → `ts`; `hash` → `tx_hash`; `ip_addr` preserved as `INET`; `id` → `legacy_tx_id`; adds `kind`, signed `delta` and `idempotency_key` |
+| `foundBlocks.db :: Blocks` | `timestamp, finder, amount, hash` | `blocks` | `hash` is the primary key; `timestamp` → `ts` |
+| `duino_blockchain.db :: Server` | `blocks, lastBlockHash` | `chain_state` | Single-row table enforced by the `one_row` check; seeded with the initial block |
+| `pools_database.db :: PoolList` (and legacy `Pools`) | `identifier, name, ip, port, Status, hidden, cpu, ram, connections, icon, lastsync, region, type, disabled, url` | `pools` | `ip` → `INET`; `port` → `INTEGER`; `Status` → `status`; `url` kept for the newer pool records |
+| `minerapi.db :: Miners` | `threadid, username, hashrate, sharetime, accepted, rejected, diff, software, identifier, algorithm, pool, walletid, threads, kolkaid, ping, iot, sharerate` | `miner_sessions` | Live snapshot, not copied by the ETL; TTL columns `last_seen`/`expires_at` and `ip` added; legacy `threadid` preserved |
+| `alt_accounts.db :: alt_accounts` | `ip_addr, usernames, change` | `alt_accounts` | CSV `usernames` normalized to one row per `(ip_addr, username)`; `change` → `changed_at`; `position` keeps CSV order |
+| `alt_accounts.db :: chain_accounts` | `address, username` | `chain_accounts` | One row per chain address |
+| `gift_cards.db :: Cards` | `timestamp, username, value, key` | `gift_cards` | `timestamp` → `ts`; `key` is the primary key |
+| `limits.db :: Limits` | `username, exlimit, last` | `limits` | `last` → `TIMESTAMPTZ` |
+| `charts/prices.db :: prices_<asset>` (one table per asset: 13 price tables) | `day_unix, day, price` | `price_history` | Normalized to `(asset, day, day_unix, price)`; `asset` is the table suffix (e.g. `xmg`, `bch`, `trx`, `nano`, `max`, `sunswap`, `ubeswap`, `pancake`, `sushi`, `nodes`, `fluffy`, `justswap`, `bitstorage`) |
+| — | — | `audit_log` | New table for admin actions and sensitive changes |
+
+Tables excluded from the ETL: `sqlite_sequence` (SQLite internal) and `minerapi.db ::
+Miners` (ephemeral snapshot, recreated by `workers/exporter.py` from `miner_sessions`).
+
+### 5.2 Schema rules
+
 | Table | Purpose |
 |---|---|
 | `users` | Account, password hash, email, `balance NUMERIC(30,10)` with `CHECK (balance >= 0)`, flags, `version` |
-| `transactions` | Immutable movements: `delta NUMERIC(30,10)`, `kind`, `recipient`, `memo`, `tx_hash`, `legacy_tx_id`, unique `idempotency_key` |
+| `transactions` | Immutable movements: `delta NUMERIC(30,10)`, `kind`, `recipient`, `memo`, `tx_hash`, `ip_addr`, `legacy_tx_id`, unique `idempotency_key` |
 | `blocks` | Found blocks (unique hash) |
 | `chain_state` | Single row with `blocks` and `last_block_hash` |
 | `pools` | Registered pools and their state |
-| `miner_sessions` | Active miners with `expires_at` TTL |
-| `alt_accounts` | Normalized `(ip_addr, username, changed_at)` |
-| `chain_accounts`, `gift_cards`, `limits` | Chain addresses, gift cards, limits |
-| `price_history` | Daily `(asset, day)` price |
+| `miner_sessions` | Active miners with `threadid`, `expires_at` TTL and `last_seen` |
+| `alt_accounts` | Normalized `(ip_addr, username, changed_at, position)` |
+| `chain_accounts` | Chain address ↔ username |
+| `gift_cards` | Gift card keys and values |
+| `limits` | Per-user limits and last update |
+| `price_history` | Daily `(asset, day, day_unix, price)` price |
 | `audit_log` | Admin actions and sensitive changes |
 
-Rules:
-
 - `Decimal` in Python, `NUMERIC(30,10)` in SQL; `float` is never used for balances.
-- `TIMESTAMPTZ` for all dates.
-- Indexes on `(username, id DESC)` and `(recipient, id DESC)` for transaction history.
+- `TIMESTAMPTZ` for all dates; legacy epoch integers and `dd/mm/YYYY HH:MM:SS` strings are
+  converted during ETL and invalid values are reported.
+- Indexes on `(username, id DESC)` and `(recipient, id DESC)` for transaction history,
+  `(balance DESC)` for leaderboards and `(expires_at)` for miner expiry.
 - Parameterized SQL only; never `SELECT *`.
-- Schema versioned with Alembic.
+- Schema versioned with Alembic under `migrations/` (`0001_initial_schema`).
 - PostgreSQL configuration: `synchronous_commit=on`, `wal_compression=on`,
   `pg_stat_statements`, `auto_explain`, slow query logging (`250ms`), `scram-sha-256`
   authentication, PgBouncer in transaction mode when multiple gateway replicas connect.
 - Backups: continuous PITR with `pgbackrest` or `wal-g` (weekly full, daily incremental,
   WAL archiving); test restores are mandatory.
 
-Key indexes and constraints:
+### 5.3 Key DDL
+
+The complete DDL is in `migrations/versions/0001_initial_schema.py`. Core tables:
 
 ```sql
+CREATE EXTENSION IF NOT EXISTS citext;
+
 CREATE TABLE users (
     username        TEXT PRIMARY KEY CHECK (username ~ '^[A-Za-z0-9_-]{1,64}$'),
     password_hash   TEXT NOT NULL,
@@ -246,26 +278,35 @@ CREATE TABLE users (
     balance         NUMERIC(30,10) NOT NULL DEFAULT 0 CHECK (balance >= 0),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     rig_verified    BOOLEAN NOT NULL DEFAULT FALSE,
-    trustscore      INTEGER NOT NULL DEFAULT 5,
+    last_seen       TIMESTAMPTZ,
+    stake           INTEGER NOT NULL DEFAULT 0,
+    warnings        INTEGER NOT NULL DEFAULT 0,
+    ban_reason      TEXT NOT NULL DEFAULT 'None',
     ban             INTEGER NOT NULL DEFAULT 0,
+    max_miners      INTEGER NOT NULL DEFAULT 2,
+    reg_country     TEXT NOT NULL DEFAULT 'None',
+    trustscore      INTEGER NOT NULL DEFAULT 0,
+    miner_password  INTEGER,
     version         BIGINT NOT NULL DEFAULT 0
 );
 
 CREATE TABLE transactions (
-    id               BIGSERIAL PRIMARY KEY,
+    id               BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
     ts               TIMESTAMPTZ NOT NULL DEFAULT now(),
     username         TEXT NOT NULL REFERENCES users(username),
     delta            NUMERIC(30,10) NOT NULL,
-    kind             TEXT NOT NULL,          -- reward | transfer | block | adjust
+    kind             TEXT NOT NULL CHECK (kind IN ('reward', 'transfer', 'block', 'adjust')),
     recipient        TEXT REFERENCES users(username),
     memo             TEXT,
     tx_hash          TEXT,
+    ip_addr          INET,
     legacy_tx_id     BIGINT UNIQUE,
     idempotency_key  TEXT UNIQUE
 );
 CREATE INDEX transactions_username_id_idx ON transactions (username, id DESC);
 CREATE INDEX transactions_recipient_id_idx ON transactions (recipient, id DESC);
 CREATE INDEX transactions_ts_idx ON transactions (ts);
+CREATE INDEX transactions_tx_hash_idx ON transactions (tx_hash);
 ```
 
 ---
@@ -382,6 +423,12 @@ All infrastructure runs with Docker Compose:
 │       └── Caddyfile           # TCP stream proxy :2806-2815
 ├── pyproject.toml              # project metadata, ruff, mypy, pytest, coverage
 ├── uv.lock                     # locked dependencies
+├── alembic.ini                 # Alembic configuration
+├── migrations/
+│   ├── env.py                  # async migration environment
+│   ├── script.py.mako
+│   └── versions/
+│       └── 0001_initial_schema.py  # full PostgreSQL 18 schema
 ├── lefthook.yml                # pre-commit / pre-push / commit-msg hooks
 ├── .github/
 │   ├── workflows/ci.yml        # lock check, ruff, mypy, pytest, pip-audit

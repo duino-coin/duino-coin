@@ -1,0 +1,48 @@
+"""Tests for environment-backed settings."""
+
+from collections.abc import Iterator
+
+import pytest
+from pydantic import ValidationError
+
+from duco_server.config import Settings, get_settings
+
+
+@pytest.fixture(autouse=True)
+def clear_settings_cache() -> Iterator[None]:
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+def test_settings_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://duco:duco@localhost:5432/duco")
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+    monkeypatch.setenv("HMAC_SECRET", "super-secret")
+    settings = Settings(_env_file=None)
+    assert settings.database_url == "postgresql://duco:duco@localhost:5432/duco"
+    assert settings.redis_url == "redis://localhost:6379/0"
+    assert settings.hmac_secret.get_secret_value() == "super-secret"
+    assert settings.server_ver == "2.0.0"
+    assert settings.ports == "2806-2815"
+    assert settings.log_level == "INFO"
+    assert settings.smtp_host is None
+    assert settings.google_client_id is None
+    assert "super-secret" not in repr(settings)
+
+
+def test_get_settings_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://duco:duco@localhost:5432/duco")
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+    monkeypatch.setenv("HMAC_SECRET", "super-secret")
+    first = get_settings()
+    second = get_settings()
+    assert first is second
+
+
+def test_missing_required_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("HMAC_SECRET", raising=False)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
