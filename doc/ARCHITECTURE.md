@@ -94,8 +94,9 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
 - The gateway never touches storage directly; it calls the domain/repositories.
 - `sessions.py`: random token (`secrets.token_urlsafe(32)`), 24 h default TTL, stored in
   Redis (`session:{token}`) with `SET NX EX`; collisions are retried up to 3 times.
-- `ratelimit.py`: Redis token bucket per IP and per user, plus a concurrent connection
-  limit per IP.
+- `ratelimit.py`: atomic Lua token bucket per IP (60 burst, 1 token/s) and per user
+  (30 burst, 0.5 token/s), plus an atomic per-IP concurrent connection limit (20 default,
+  24 h crash-cleanup TTL). Results expose `allowed`, `remaining` and `retry_after_seconds`.
 
 ### 3.2 Domain (`domain/`)
 
