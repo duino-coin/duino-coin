@@ -8,6 +8,7 @@ license = "MIT"
 dependencies = [
     "alembic>=1.20.1",
     "asyncpg>=0.32.0",
+    "bcrypt>=5.1.0",
     "pydantic-settings>=2.16.4",
     "redis>=8.2.1",
     "sqlalchemy[asyncio]>=2.1.10",

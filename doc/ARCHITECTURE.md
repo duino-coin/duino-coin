@@ -114,7 +114,7 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 
 | Module | Responsibility |
 |---|---|
-| `accounts.py` | Users, verification, bcrypt password hashing, bans, trustscore |
+| `accounts.py` | Users, verification, bcrypt password hashing, bans, trustscore. Usernames follow `^[A-Za-z0-9_-]{1,64}$`; emails are trimmed/lowercased; new and verified passwords are limited to bcrypt's 72-byte input |
 | `transactions.py` | Rewards, transfers, balances, history, idempotency |
 | `mining.py` | Share validation and block generation (when `JOB` is enabled) |
 | `pools.py` | Pool registration/sync, payload and signature validation |
