@@ -4,13 +4,18 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from ipaddress import IPv4Address, IPv6Address
 from typing import Any
 
 import pytest
 
 from duco_server.infra.db import Database
-from duco_server.infra.repos.pools import PoolRegistrationOutcome, PoolsRepository
+from duco_server.infra.repos.pools import (
+    PoolRegistrationOutcome,
+    PoolsRepository,
+    PoolSummary,
+)
 
 
 class FakeTransaction:
@@ -32,7 +37,9 @@ class FakeConnection:
 
     def __init__(self) -> None:
         self.fetchval_result: Any = None
+        self.rows: list[dict[str, Any]] = []
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
+        self.fetch_calls: list[tuple[str, tuple[Any, ...]]] = []
         self.execute_calls: list[tuple[str, tuple[Any, ...]]] = []
         self.transactions: list[FakeTransaction] = []
 
@@ -44,6 +51,10 @@ class FakeConnection:
     async def fetchval(self, query: str, *args: Any) -> Any:
         self.calls.append((query, args))
         return self.fetchval_result
+
+    async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
+        self.fetch_calls.append((query, args))
+        return self.rows
 
     async def execute(self, query: str, *args: Any) -> str:
         self.execute_calls.append((query, args))
@@ -227,3 +238,80 @@ async def test_remove_pool_deletes_and_reports_existence() -> None:
 
     connection.fetchval_result = None
     assert await repository.remove_pool("missing") is False
+
+
+async def test_list_pools_maps_explicit_columns() -> None:
+    repository, connection, pool = _repository()
+    synced_at = datetime(2026, 12, 28, 12, 0, 0, tzinfo=UTC)
+    connection.rows = [
+        {
+            "identifier": "pool-1",
+            "name": "Pool One",
+            "host": "pool.example",
+            "ip": None,
+            "port": 2811,
+            "status": "True",
+            "hidden": False,
+            "cpu": 12.5,
+            "ram": 40.0,
+            "connections": 7,
+            "lastsync": synced_at,
+            "disabled": False,
+        },
+        {
+            "identifier": "pool-2",
+            "name": "Pool Two",
+            "host": None,
+            "ip": "127.0.0.1",
+            "port": None,
+            "status": "False",
+            "hidden": True,
+            "cpu": None,
+            "ram": None,
+            "connections": 0,
+            "lastsync": None,
+            "disabled": True,
+        },
+    ]
+
+    summaries = await repository.list_pools()
+
+    assert pool.acquire_count == 1
+    assert summaries == (
+        PoolSummary(
+            identifier="pool-1",
+            name="Pool One",
+            host="pool.example",
+            ip=None,
+            port=2811,
+            status="True",
+            hidden=False,
+            cpu=12.5,
+            ram=40.0,
+            connections=7,
+            lastsync=synced_at,
+            disabled=False,
+        ),
+        PoolSummary(
+            identifier="pool-2",
+            name="Pool Two",
+            host=None,
+            ip="127.0.0.1",
+            port=None,
+            status="False",
+            hidden=True,
+            cpu=None,
+            ram=None,
+            connections=0,
+            lastsync=None,
+            disabled=True,
+        ),
+    )
+    query, args = connection.fetch_calls[0]
+    assert query == (
+        "SELECT identifier, name, host, ip::text AS ip, port, status, "
+        "hidden, cpu, ram, connections, lastsync, disabled "
+        "FROM pools "
+        "ORDER BY identifier"
+    )
+    assert args == ()

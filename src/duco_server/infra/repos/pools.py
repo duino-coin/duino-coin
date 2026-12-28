@@ -1,5 +1,7 @@
-"""Pools repository: registration, login status and removal."""
+"""Pools repository: registration, login status, sync and removal."""
 
+from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from ipaddress import IPv4Address, IPv6Address, ip_address
 
@@ -11,6 +13,24 @@ class PoolRegistrationOutcome(StrEnum):
 
     CREATED = "created"
     ALREADY_EXISTS = "already_exists"
+
+
+@dataclass(frozen=True, slots=True)
+class PoolSummary:
+    """Pool row exposed to the admin CLI."""
+
+    identifier: str
+    name: str
+    host: str | None
+    ip: str | None
+    port: int | None
+    status: str
+    hidden: bool
+    cpu: float | None
+    ram: float | None
+    connections: int
+    lastsync: datetime | None
+    disabled: bool
 
 
 class PoolsRepository:
@@ -99,6 +119,33 @@ class PoolsRepository:
                 identifier,
             )
         return deleted is not None
+
+    async def list_pools(self) -> tuple[PoolSummary, ...]:
+        """Return all registered pools ordered by identifier."""
+        async with self._database.acquire() as connection:
+            rows = await connection.fetch(
+                "SELECT identifier, name, host, ip::text AS ip, port, status, "
+                "hidden, cpu, ram, connections, lastsync, disabled "
+                "FROM pools "
+                "ORDER BY identifier"
+            )
+        return tuple(
+            PoolSummary(
+                identifier=str(row["identifier"]),
+                name=str(row["name"]),
+                host=None if row["host"] is None else str(row["host"]),
+                ip=None if row["ip"] is None else str(row["ip"]),
+                port=None if row["port"] is None else int(row["port"]),
+                status=str(row["status"]),
+                hidden=bool(row["hidden"]),
+                cpu=None if row["cpu"] is None else float(row["cpu"]),
+                ram=None if row["ram"] is None else float(row["ram"]),
+                connections=int(row["connections"]),
+                lastsync=row["lastsync"],
+                disabled=bool(row["disabled"]),
+            )
+            for row in rows
+        )
 
 
 def _parse_ip_address(host: str) -> IPv4Address | IPv6Address | None:

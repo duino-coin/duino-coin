@@ -1,5 +1,6 @@
 """Users repository."""
 
+import json
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import StrEnum
@@ -118,3 +119,60 @@ class UserRepository:
         if balance is None:
             return None
         return Decimal(str(balance))
+
+    async def set_ban(
+        self,
+        username: str,
+        *,
+        banned: bool,
+        reason: str,
+        actor: str,
+    ) -> bool:
+        """Set a user's ban flag and append an audit entry in one transaction."""
+        reason_value = _validate_ban_reason(reason) if banned else "None"
+        actor_value = _validate_audit_actor(actor)
+        ban_value = 1 if banned else 0
+        action = "ban" if banned else "unban"
+        details = json.dumps(
+            {"ban": ban_value, "reason": reason_value},
+            sort_keys=True,
+        )
+        async with self._database.transaction() as connection:
+            updated = await connection.fetchval(
+                "UPDATE users "
+                "SET ban = $1, ban_reason = $2, version = version + 1 "
+                "WHERE username = $3 "
+                "RETURNING username",
+                ban_value,
+                reason_value,
+                username,
+            )
+            if updated is None:
+                return False
+            await connection.execute(
+                "INSERT INTO audit_log (actor, action, target, details) "
+                "VALUES ($1, $2, $3, $4::jsonb)",
+                actor_value,
+                action,
+                username,
+                details,
+            )
+        return True
+
+
+def _validate_ban_reason(reason: str) -> str:
+    value = reason.strip()
+    if not value:
+        raise ValueError("ban reason must not be empty")
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("ban reason must be a single line")
+    return value
+
+
+def _validate_audit_actor(actor: str) -> str:
+    value = actor.strip()
+    if not value:
+        raise ValueError("audit actor must not be empty")
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("audit actor must be a single line")
+    return value

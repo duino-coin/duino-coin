@@ -209,7 +209,8 @@ Pure, testable logic with no network, Redis or SQL dependencies:
   `INSERT ... ON CONFLICT DO NOTHING RETURNING username` and classifies conflicting
   usernames/emails into `CreateUserOutcome`, `replace_password_hash`, which runs
   `UPDATE users SET password_hash = $1, version = version + 1 WHERE username = $2 AND password_hash = $3 RETURNING username`
-  only after a successful password check, plus `get_balance` and `user_exists`.
+  only after a successful password check, plus `get_balance`, `user_exists` and
+  `set_ban` (updates `ban`/`ban_reason`/`version` and appends `audit_log` atomically).
   `transactions.py` provides `transfer`, which locks both accounts inside one transaction,
   checks existence and funds, updates both balances with `version = version + 1`, and
   inserts the signed transfer movement with a generated 20-byte hex `tx_hash`. The peer IP
@@ -219,9 +220,10 @@ Pure, testable logic with no network, Redis or SQL dependencies:
   `pools.py` provides `add_pool` (`INSERT ... ON CONFLICT (identifier) DO NOTHING
   RETURNING identifier`), `login_pool` (updates host/IP/port, marks the pool online and
   clears connections), `record_sync` (updates CPU/RAM/connections/lastsync and increments
-  `chain_state.blocks` in one transaction) and `remove_pool`
-  (`DELETE ... RETURNING identifier`). Pool hosts are stored verbatim in `pools.host`;
-  `pools.ip` is populated only when the host parses as an IP address.
+  `chain_state.blocks` in one transaction), `remove_pool`
+  (`DELETE ... RETURNING identifier`) and `list_pools` (explicit columns for admin
+  inspection). Pool hosts are stored verbatim in `pools.host`; `pools.ip` is populated
+  only when the host parses as an IP address.
 - `mailer.py`: queued email delivery, templates loaded once, credentials from the
   environment.
 
@@ -237,7 +239,7 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 | `backups.py` | Run `pgbackrest`/`wal-g` PITR backups |
 | `promo.py` | Promotional emails through a rate-limited queue |
 | `alts.py` | Alt-account checks asynchronously/queued |
-| `admin.py` | Admin CLI (`typer`/`click`) separated from the server process and authenticated by OS role: ban/unban, jail, balance lookups, pool inspection |
+| `admin.py` | Admin CLI (`python -m duco_server.workers.admin`, stdlib `argparse`) separated from the server process and authenticated by OS/env access: `balance`, `ban --reason`, `unban` and `pools`. Ban/unban update `users.ban`/`ban_reason`/`version` and insert an `audit_log` row with actor/details in one PostgreSQL transaction |
 
 ### 3.5 Configuration (`config.py`)
 
@@ -428,6 +430,20 @@ client ──DISC,user,secret──▶ gateway
    every token listed in `session:user:{username}` and the index itself. Existing
    connections keep their socket open, but session-authenticated commands (`BALA`,
    `SEND`, `CHGP`) fail because their token no longer resolves.
+
+### 4.10 Admin CLI
+
+`python -m duco_server.workers.admin` connects directly to PostgreSQL using the same
+`DATABASE_URL` setting and never opens protocol listeners:
+
+- `balance USERNAME`: prints the normalized `NUMERIC(30,10)` balance or exits `1` when
+  the account does not exist.
+- `ban USERNAME --reason TEXT [--actor ACTOR]`: sets `ban = 1`, stores the single-line
+  reason, increments `version` and inserts a `ban` row in `audit_log` within the same
+  transaction.
+- `unban USERNAME [--actor ACTOR]`: resets `ban = 0`, `ban_reason = 'None'`, increments
+  `version` and inserts an `unban` audit row.
+- `pools`: lists registered pools with host/IP/port/status/connections/flags.
 
 ---
 
