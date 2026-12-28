@@ -82,7 +82,9 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
   unknown fields; `GTXL` limits are capped at 15 transactions for legacy compatibility.
 - Handlers:
   - `VER`, `PING`, `MOTD`.
-  - `LOGI`: bcrypt in threadpool + atomic Redis rate limit + session token creation.
+  - `LOGI`: Argon2id/bcrypt verification in threadpool + atomic Redis rate limit +
+    session token creation. Successful logins against legacy bcrypt hashes rehash the
+    password to Argon2id.
   - `BALA`: balance from Redis cache (`balance:{user}`, TTL 5 s, invalidated on write) or
     from PostgreSQL.
   - `UEXI`, `GTXL` (paginated and limited).
@@ -114,7 +116,7 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 
 | Module | Responsibility |
 |---|---|
-| `accounts.py` | Users, verification, bcrypt password hashing, bans, trustscore. Usernames follow `^[A-Za-z0-9_-]{1,64}$`; emails are trimmed/lowercased; new and verified passwords are limited to bcrypt's 72-byte input |
+| `accounts.py` | Users, verification, password hashing, bans, trustscore. New passwords use Argon2id; legacy bcrypt hashes remain verifiable and are transparently rehashed to Argon2id on successful login. Usernames follow `^[A-Za-z0-9_-]{1,64}$`; emails are trimmed/lowercased; new passwords are limited to 1024 bytes |
 | `transactions.py` | Rewards, transfers, balances, history, idempotency |
 | `mining.py` | Share validation and block generation (when `JOB` is enabled) |
 | `pools.py` | Pool registration/sync, payload and signature validation |
@@ -173,12 +175,15 @@ or empty.
 client ──LOGI,user,pass──▶ gateway
   gateway ──rate-limit(ip,user) Redis──▶ allow?
   gateway ──SELECT password_hash,ban FROM users──▶ PostgreSQL
-  gateway ──bcrypt in threadpool──▶ verify
+  gateway ──Argon2id/bcrypt in threadpool (rehash legacy to Argon2id)──▶ verify
   gateway ──SET session:{token} TTL──▶ Redis
   gateway ──OK──▶ client
 ```
 
-- No master passwords; authentication only against the user's bcrypt hash.
+- No master passwords; authentication only against the user's Argon2id or legacy bcrypt
+  hash. On successful verification, `needs_rehash` detects legacy bcrypt (or outdated
+  Argon2 parameters) and the login handler updates `users.password_hash` to a fresh
+  Argon2id hash; failed logins never modify the stored hash.
 - Failed attempts are counted atomically in Redis with a time window.
 - Internal errors are logged with a correlation id; the client gets a generic message.
 
@@ -391,7 +396,7 @@ copy of `app.py` against generated files and checks its main endpoints.
 | Control | Implementation |
 |---|---|
 | Credentials | Environment variables/secret manager; zero credentials in code; `gitleaks` in pre-commit |
-| Authentication | bcrypt in threadpool; atomic Redis rate limit; no master passwords; random-token TTL sessions |
+| Authentication | Argon2id in threadpool with transparent migration from legacy bcrypt on successful login; atomic Redis rate limit; no master passwords; random-token TTL sessions |
 | SQL | Parameterized queries only; no raw-SQL command interface |
 | Network input | Strict parser, size/field limits, JSON + Pydantic; `ast.literal_eval`, `eval`, `exec`, `pickle` forbidden |
 | Pools | HMAC/mTLS, `hmac.compare_digest`, validated payloads, idempotent rewards |
