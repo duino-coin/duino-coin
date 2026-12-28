@@ -309,6 +309,20 @@ CREATE INDEX transactions_ts_idx ON transactions (ts);
 CREATE INDEX transactions_tx_hash_idx ON transactions (tx_hash);
 ```
 
+### 5.4 Additional SQLite tables (migration `0002_missing_sqlite_tables`)
+
+These tables exist in the live SQLite files but were missing from revision `0001`:
+
+| SQLite database / table | Legacy columns | PostgreSQL table | Notes |
+|---|---|---|---|
+| `charts/active_users.db :: data` | `day_unix, day, registeredusers, activeminers, hashrate` | `network_stats` | `day` primary key; `day_unix` unique; `hashrate` kept as `TEXT` |
+| `historic_data.db :: balance_data` | `id, username, timestamp, balance` | `balance_history` | `timestamp` (epoch) → `ts`; indexes `(username, ts DESC)` and `(ts DESC)` |
+| `iot_data.db :: iot_data` | `id, username, timestamp, threadid, name, value` | `iot_readings` | `timestamp` (epoch) → `ts`; indexes `(username, ts DESC)` and `(threadid, ts DESC)` |
+| `ducocube_earnings.db :: dailyprofits` | `username, balance, last_update` | `ducocube_daily_profits` | `last_update` (epoch) → `TIMESTAMPTZ` |
+| `ducocube_earnings.db :: users` | `username, balance, last_update` | `ducocube_users` | Separate legacy dataset |
+| `tempTokens.db :: tmpTokens` | `username, email, token, time` | `temporary_tokens` | `token` primary key; `time` → `created_at` |
+| `alt_addresses.sqlite :: unnamed` | `key, value` | `alt_addresses` | Key/value cache; `value` as `BYTEA` |
+
 ---
 
 ## 6. REST API compatibility (`app.py`)
