@@ -83,8 +83,12 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
 - Handlers:
   - `VER`, `PING`, `MOTD`.
   - `LOGI`: Argon2id/bcrypt verification in threadpool + atomic Redis rate limit +
-    session token creation. Successful logins against legacy bcrypt hashes rehash the
-    password to Argon2id.
+    session token creation (`AuthHandler` in `handlers/auth.py`). Successful logins
+    against legacy bcrypt hashes rehash the password to Argon2id and persist it through
+    `UserRepository.replace_password_hash`, a conditional update on the previously read
+    hash so concurrent logins cannot overwrite each other and a concurrent password
+    change is never clobbered. Banned accounts are rejected after password verification
+    without updating the hash or creating a session.
   - `BALA`: balance from Redis cache (`balance:{user}`, TTL 5 s, invalidated on write) or
     from PostgreSQL.
   - `UEXI`, `GTXL` (paginated and limited).
@@ -128,6 +132,10 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 - `redis.py`: `redis.asyncio` client with namespaces `session:`, `rl:`, `miner:`, `job:`.
 - `repos/`: SQL always parameterized (`$1`, `$2`...), no concatenation, no `SELECT *`;
   one module per aggregate (`users`, `transactions`, `blocks`, `pools`, `alts`, `prices`).
+  `users.py` provides `get_auth_record` (`SELECT password_hash, ban`) and
+  `replace_password_hash`, which runs
+  `UPDATE users SET password_hash = $1, version = version + 1 WHERE username = $2 AND password_hash = $3 RETURNING username`
+  only after a successful password check.
 - `mailer.py`: queued email delivery, templates loaded once, credentials from the
   environment.
 
@@ -175,15 +183,20 @@ or empty.
 client ──LOGI,user,pass──▶ gateway
   gateway ──rate-limit(ip,user) Redis──▶ allow?
   gateway ──SELECT password_hash,ban FROM users──▶ PostgreSQL
-  gateway ──Argon2id/bcrypt in threadpool (rehash legacy to Argon2id)──▶ verify
+  gateway ──Argon2id/bcrypt in threadpool──▶ verify
+  gateway ──UPDATE users SET password_hash (if rehash needed)──▶ PostgreSQL
   gateway ──SET session:{token} TTL──▶ Redis
-  gateway ──OK──▶ client
+  gateway ──OK (token kept in connection state)──▶ client
 ```
 
 - No master passwords; authentication only against the user's Argon2id or legacy bcrypt
-  hash. On successful verification, `needs_rehash` detects legacy bcrypt (or outdated
-  Argon2 parameters) and the login handler updates `users.password_hash` to a fresh
-  Argon2id hash; failed logins never modify the stored hash.
+  hash. `AuthHandler.handle_login` runs `verify_and_upgrade_password` in
+  `asyncio.to_thread`; on success, `needs_rehash` detects legacy bcrypt (or outdated
+  Argon2 parameters) and the handler calls `UserRepository.replace_password_hash` to
+  persist the fresh Argon2id hash before creating the Redis session. Failed logins,
+  unknown users and banned accounts never modify the stored hash. The legacy `LOGI`
+  response remains `OK`; the session token is returned in `LoginResult.token` for the
+  connection layer to associate with the connection.
 - Failed attempts are counted atomically in Redis with a time window.
 - Internal errors are logged with a correlation id; the client gets a generic message.
 
