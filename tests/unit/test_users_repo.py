@@ -101,6 +101,21 @@ async def test_replace_password_hash_reports_lost_race() -> None:
     assert connection.fetchval_result is None
 
 
+async def test_user_exists_queries_exists() -> None:
+    repository, connection, pool = _repository()
+    connection.fetchval_result = True
+
+    assert await repository.user_exists("alice") is True
+    assert pool.acquire_count == 1
+    kind, query, args = connection.calls[0]
+    assert kind == "fetchval"
+    assert query == "SELECT EXISTS(SELECT 1 FROM users WHERE username = $1)"
+    assert args == ("alice",)
+
+    connection.fetchval_result = False
+    assert await repository.user_exists("missing") is False
+
+
 async def test_get_balance_returns_numeric_or_none() -> None:
     repository, connection, _ = _repository()
     connection.fetchval_result = Decimal("12.5000000000")

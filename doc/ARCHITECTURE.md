@@ -108,7 +108,14 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
     Legacy error responses (`NO,Incorrect amount`, `NO,Recipient doesn't exist`,
     `NO,Sender doesn't exist`, `NO,You're sending funds to yourself`, `NO,Not logged in`)
     are preserved.
-  - `UEXI`, `GTXL` (paginated and limited).
+  - `UEXI`: `HistoryHandler` checks `users.username` via `UserRepository.user_exists` and
+    returns the legacy `OK,User is registered` / `NO,User is not registered` responses.
+  - `GTXL`: `HistoryHandler` loads the newest rows where the username is sender or
+    recipient (`ORDER BY id DESC`, limit already capped at 15 by the parser), maps the
+    signed `delta` to the legacy non-negative `Amount`, formats `ts` in UTC as
+    `dd/mm/YYYY` `Date` and `HH:MM:SS` `Time`, sanitizes memo characters and returns the
+    legacy Python-dict string keyed `"0"`, `"1"`, ... newest first. It requires no session,
+    matching legacy behavior; unknown users return `{}`.
   - `DISC`: authenticated admin only.
   - `PoolSync`, `PoolLogin`, `PoolLoginAdd`, `PoolLoginRemove`: HMAC/mTLS authentication,
     Pydantic payload validation, idempotent rewards.
@@ -157,11 +164,13 @@ Pure, testable logic with no network, Redis or SQL dependencies:
   `users.py` provides `get_auth_record` (`SELECT password_hash, ban`),
   `replace_password_hash`, which runs
   `UPDATE users SET password_hash = $1, version = version + 1 WHERE username = $2 AND password_hash = $3 RETURNING username`
-  only after a successful password check, plus `get_balance`.
+  only after a successful password check, plus `get_balance` and `user_exists`.
   `transactions.py` provides `transfer`, which locks both accounts inside one transaction,
   checks existence and funds, updates both balances with `version = version + 1`, and
   inserts the signed transfer movement with a generated 20-byte hex `tx_hash`. The peer IP
-  is stored as `INET` when parseable and `NULL` otherwise.
+  is stored as `INET` when parseable and `NULL` otherwise. It also provides
+  `get_recent_for_user(username, limit)`, selecting explicit history columns
+  (`ts, username, delta, recipient, memo, tx_hash`) ordered by `id DESC`.
 - `mailer.py`: queued email delivery, templates loaded once, credentials from the
   environment.
 
@@ -566,7 +575,7 @@ All infrastructure runs with Docker Compose:
 │       │   ├── protocol.py     # strict line parser
 │       │   ├── ratelimit.py    # Redis token bucket
 │       │   ├── sessions.py     # Redis sessions
-│       │   └── handlers/       # auth, balance, transfers, pool_sync, misc
+│       │   └── handlers/       # auth, balance, transfers, history, pool_sync, misc
 │       ├── domain/
 │       │   ├── accounts.py
 │       │   ├── transactions.py

@@ -20,7 +20,13 @@ from duco_server.gateway.handlers.balance import (
 )
 from duco_server.gateway.handlers.misc import MiscHandler
 from duco_server.gateway.handlers.transfers import SendResult, SendStatus
-from duco_server.gateway.protocol import BalanceCommand, LoginCommand, SendCommand
+from duco_server.gateway.protocol import (
+    BalanceCommand,
+    LoginCommand,
+    SendCommand,
+    TransactionsCommand,
+    UserExistsCommand,
+)
 from duco_server.gateway.server import (
     INTERNAL_ERROR_RESPONSE,
     PROTOCOL_ERROR_RESPONSE,
@@ -122,6 +128,24 @@ class FakeSend:
             response=self.response,
             tx_hash="ab" * 20,
         )
+
+
+@dataclass
+class FakeHistory:
+    """History handler fake recording UEXI and GTXL calls."""
+
+    user_exists_response: str = "OK,User is registered"
+    transactions_response: str = "{}"
+    user_exists_calls: list[UserExistsCommand] = field(default_factory=list)
+    transactions_calls: list[TransactionsCommand] = field(default_factory=list)
+
+    async def handle_user_exists(self, command: UserExistsCommand) -> str:
+        self.user_exists_calls.append(command)
+        return self.user_exists_response
+
+    async def handle_transactions(self, command: TransactionsCommand) -> str:
+        self.transactions_calls.append(command)
+        return self.transactions_response
 
 
 @dataclass
@@ -232,6 +256,7 @@ def _make_server(
     auth: FakeAuth | None = None,
     balance: FakeBalance | None = None,
     send: FakeSend | None = None,
+    history: FakeHistory | None = None,
     limiter: FakeConnectionLimiter | None = None,
     idle_timeout: float = 1.0,
     command_timeout: float = 1.0,
@@ -240,11 +265,13 @@ def _make_server(
     auth_handler = auth or FakeAuth()
     balance_handler = balance or FakeBalance()
     send_handler = send or FakeSend()
+    history_handler = history or FakeHistory()
     connection_limiter = limiter or FakeConnectionLimiter()
     server = GatewayServer(
         auth=auth_handler,  # type: ignore[arg-type]
         balance=balance_handler,  # type: ignore[arg-type]
         send=send_handler,  # type: ignore[arg-type]
+        history=history_handler,  # type: ignore[arg-type]
         misc=MiscHandler(server_ver="2.0.0", motd="Welcome"),
         connection_limiter=connection_limiter,  # type: ignore[arg-type]
         host="127.0.0.1",
@@ -360,7 +387,7 @@ async def test_legacy_command_responses_and_unsupported_fallback() -> None:
             b"REGI,alice,pass,alice@example.com\n",
             b"CHGP,old,new\n",
             b"DISC,alice,pass\n",
-            b"UEXI,alice\n",
+            b"PoolLoginRemove,secret,pool-1\n",
         ]
     )
     writer = FakeWriter()
@@ -374,6 +401,24 @@ async def test_legacy_command_responses_and_unsupported_fallback() -> None:
         USE_WEB_WALLET_RESPONSE,
         "NO,Incorrect password",
         UNSUPPORTED_COMMAND_RESPONSE,
+    ]
+
+
+async def test_query_commands_are_dispatched_to_history_handler() -> None:
+    history = FakeHistory(
+        user_exists_response="NO,User is not registered",
+        transactions_response="{}",
+    )
+    reader = FakeReader([b"UEXI,alice\n", b"GTXL,alice,10\n"])
+    writer = FakeWriter()
+    server, _, _, _ = _make_server(history=history)
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == ["NO,User is not registered", "{}"]
+    assert history.user_exists_calls == [UserExistsCommand(username="alice")]
+    assert history.transactions_calls == [
+        TransactionsCommand(username="alice", limit=10),
     ]
 
 

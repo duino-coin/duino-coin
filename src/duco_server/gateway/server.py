@@ -10,6 +10,7 @@ from typing import Final
 
 from duco_server.gateway.handlers.auth import AuthHandler
 from duco_server.gateway.handlers.balance import BalanceHandler
+from duco_server.gateway.handlers.history import HistoryHandler
 from duco_server.gateway.handlers.misc import MiscHandler
 from duco_server.gateway.handlers.transfers import SendHandler
 from duco_server.gateway.protocol import (
@@ -25,6 +26,8 @@ from duco_server.gateway.protocol import (
     ProtocolError,
     RegisterCommand,
     SendCommand,
+    TransactionsCommand,
+    UserExistsCommand,
     VerCommand,
     parse_line,
 )
@@ -59,6 +62,7 @@ class GatewayServer:
         auth: AuthHandler,
         balance: BalanceHandler,
         send: SendHandler,
+        history: HistoryHandler,
         misc: MiscHandler,
         connection_limiter: ConnectionLimiter,
         host: str = DEFAULT_HOST,
@@ -75,6 +79,7 @@ class GatewayServer:
         self._auth = auth
         self._balance = balance
         self._send = send
+        self._history = history
         self._misc = misc
         self._connection_limiter = connection_limiter
         self._host = host
@@ -228,6 +233,10 @@ class GatewayServer:
                 ip_addr=ip_addr,
             )
             return _DispatchResult(response=send_result.response)
+        if isinstance(command, UserExistsCommand):
+            return _DispatchResult(response=await self._history.handle_user_exists(command))
+        if isinstance(command, TransactionsCommand):
+            return _DispatchResult(response=await self._history.handle_transactions(command))
         if isinstance(command, VerCommand):
             return _DispatchResult(response=self._misc.handle_ver())
         if isinstance(command, PingCommand):

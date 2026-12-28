@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 from ipaddress import IPv6Address, ip_address
 from typing import Any
@@ -14,6 +15,7 @@ import pytest
 import duco_server.infra.repos.transactions as transactions_module
 from duco_server.infra.db import Database
 from duco_server.infra.repos.transactions import (
+    TransactionRecord,
     TransactionRepository,
     TransferOutcome,
     TransferOutcomeStatus,
@@ -241,6 +243,67 @@ async def test_transfer_rejects_non_positive_or_non_finite_amount(amount: Decima
             amount=amount,
             memo="test",
         )
+    assert pool.acquire_count == 0
+
+
+async def test_get_recent_for_user_maps_rows_and_uses_parameterized_query() -> None:
+    repository, connection, pool = _repository()
+    timestamp = datetime(2026, 12, 28, 10, 30, 0, tzinfo=UTC)
+    connection.rows = [
+        {
+            "ts": timestamp,
+            "username": "alice",
+            "delta": Decimal("-12.5000000000"),
+            "recipient": "bob",
+            "memo": "thanks",
+            "tx_hash": "abc123",
+        },
+        {
+            "ts": timestamp,
+            "username": "Duino-Coin Masternode",
+            "delta": Decimal("5.0000000000"),
+            "recipient": None,
+            "memo": None,
+            "tx_hash": None,
+        },
+    ]
+
+    records = await repository.get_recent_for_user("alice", 5)
+
+    assert records == (
+        TransactionRecord(
+            ts=timestamp,
+            username="alice",
+            delta=Decimal("-12.5"),
+            recipient="bob",
+            memo="thanks",
+            tx_hash="abc123",
+        ),
+        TransactionRecord(
+            ts=timestamp,
+            username="Duino-Coin Masternode",
+            delta=Decimal("5"),
+            recipient=None,
+            memo=None,
+            tx_hash=None,
+        ),
+    )
+    assert pool.acquire_count == 1
+    query, args = connection.fetch_calls[0]
+    assert query == (
+        "SELECT ts, username, delta, recipient, memo, tx_hash "
+        "FROM transactions "
+        "WHERE username = $1 OR recipient = $1 "
+        "ORDER BY id DESC LIMIT $2"
+    )
+    assert args == ("alice", 5)
+
+
+async def test_get_recent_for_user_rejects_non_positive_limit() -> None:
+    repository, _, pool = _repository()
+
+    with pytest.raises(ValueError, match="limit"):
+        await repository.get_recent_for_user("alice", 0)
     assert pool.acquire_count == 0
 
 

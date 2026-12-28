@@ -14,6 +14,7 @@ from duco_server.config import Settings, get_settings, parse_ports
 from duco_server.gateway.balance_cache import BalanceCache
 from duco_server.gateway.handlers.auth import AuthHandler
 from duco_server.gateway.handlers.balance import BalanceHandler
+from duco_server.gateway.handlers.history import HistoryHandler
 from duco_server.gateway.handlers.misc import MiscHandler
 from duco_server.gateway.handlers.transfers import SendHandler
 from duco_server.gateway.ratelimit import ConnectionLimiter, RateLimiter
@@ -67,12 +68,17 @@ class GatewayApplication:
                 transactions=transactions,
                 balances=balance_cache,
             )
+            history = HistoryHandler(
+                users=users,
+                transactions=transactions,
+            )
             misc = MiscHandler(server_ver=settings.server_ver)
             servers = tuple(
                 GatewayServer(
                     auth=auth,
                     balance=balance,
                     send=send,
+                    history=history,
                     misc=misc,
                     connection_limiter=connection_limiter,
                     port=port,

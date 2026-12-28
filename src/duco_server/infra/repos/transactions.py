@@ -1,6 +1,7 @@
 """Transactions repository."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
 from ipaddress import IPv4Address, IPv6Address
@@ -31,6 +32,18 @@ class TransferOutcome:
 
     def __bool__(self) -> bool:
         return self.status is TransferOutcomeStatus.COMPLETED
+
+
+@dataclass(frozen=True, slots=True)
+class TransactionRecord:
+    """Transaction row needed by protocol history responses."""
+
+    ts: datetime
+    username: str
+    delta: Decimal
+    recipient: str | None
+    memo: str | None
+    tx_hash: str | None
 
 
 class TransactionRepository:
@@ -95,4 +108,33 @@ class TransactionRepository:
         return TransferOutcome(
             status=TransferOutcomeStatus.COMPLETED,
             tx_hash=tx_hash,
+        )
+
+    async def get_recent_for_user(
+        self,
+        username: str,
+        limit: int,
+    ) -> tuple[TransactionRecord, ...]:
+        """Fetch the newest transactions where a user is sender or recipient."""
+        if limit <= 0:
+            raise ValueError("transaction limit must be positive")
+        async with self._database.acquire() as connection:
+            rows = await connection.fetch(
+                "SELECT ts, username, delta, recipient, memo, tx_hash "
+                "FROM transactions "
+                "WHERE username = $1 OR recipient = $1 "
+                "ORDER BY id DESC LIMIT $2",
+                username,
+                limit,
+            )
+        return tuple(
+            TransactionRecord(
+                ts=row["ts"],
+                username=str(row["username"]),
+                delta=Decimal(str(row["delta"])),
+                recipient=None if row["recipient"] is None else str(row["recipient"]),
+                memo=None if row["memo"] is None else str(row["memo"]),
+                tx_hash=None if row["tx_hash"] is None else str(row["tx_hash"]),
+            )
+            for row in rows
         )

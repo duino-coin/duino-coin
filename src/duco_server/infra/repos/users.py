@@ -54,6 +54,15 @@ class UserRepository:
             )
         return updated is not None
 
+    async def user_exists(self, username: str) -> bool:
+        """Return whether a username is registered."""
+        async with self._database.acquire() as connection:
+            exists = await connection.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE username = $1)",
+                username,
+            )
+        return bool(exists)
+
     async def get_balance(self, username: str) -> Decimal | None:
         """Fetch a user's balance, returning None when the account does not exist."""
         async with self._database.acquire() as connection:
