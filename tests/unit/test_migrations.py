@@ -32,6 +32,7 @@ def test_initial_migration_emits_sql(
     ):
         assert f"CREATE TABLE {table}" in sql
     assert "INSERT INTO chain_state" in sql
+    assert "ALTER TABLE pools ADD COLUMN host TEXT" in sql
 
 
 @pytest.mark.parametrize(

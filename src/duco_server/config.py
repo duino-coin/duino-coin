@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     database_url: str
     redis_url: str
     hmac_secret: SecretStr
+    pool_password: SecretStr | None = None
     server_ver: str = "2.0.0"
     ports: str = "2806-2815"
     log_level: str = "INFO"
@@ -80,6 +81,13 @@ class Settings(BaseSettings):
     @classmethod
     def _database_url_has_password(cls, value: str) -> str:
         return validate_database_url_password(value)
+
+    @field_validator("pool_password")
+    @classmethod
+    def _pool_password_not_empty(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and not value.get_secret_value():
+            raise ValueError("POOL_PASSWORD must not be empty")
+        return value
 
     @field_validator("ports")
     @classmethod

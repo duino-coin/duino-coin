@@ -13,6 +13,7 @@ from duco_server.gateway.handlers.auth import AuthHandler
 from duco_server.gateway.handlers.balance import BalanceHandler
 from duco_server.gateway.handlers.history import HistoryHandler
 from duco_server.gateway.handlers.misc import MiscHandler
+from duco_server.gateway.handlers.pool_sync import PoolHandler
 from duco_server.gateway.handlers.transfers import SendHandler
 from duco_server.gateway.protocol import (
     MAX_LINE_BYTES,
@@ -24,6 +25,9 @@ from duco_server.gateway.protocol import (
     LoginCommand,
     MotdCommand,
     PingCommand,
+    PoolLoginAddCommand,
+    PoolLoginCommand,
+    PoolLoginRemoveCommand,
     ProtocolError,
     RegisterCommand,
     SendCommand,
@@ -64,6 +68,7 @@ class GatewayServer:
         balance: BalanceHandler,
         send: SendHandler,
         history: HistoryHandler,
+        pools: PoolHandler,
         misc: MiscHandler,
         connection_limiter: ConnectionLimiter,
         host: str = DEFAULT_HOST,
@@ -82,6 +87,7 @@ class GatewayServer:
         self._balance = balance
         self._send = send
         self._history = history
+        self._pools = pools
         self._misc = misc
         self._connection_limiter = connection_limiter
         self._host = host
@@ -248,6 +254,12 @@ class GatewayServer:
             return _DispatchResult(response=await self._history.handle_user_exists(command))
         if isinstance(command, TransactionsCommand):
             return _DispatchResult(response=await self._history.handle_transactions(command))
+        if isinstance(command, PoolLoginCommand):
+            return _DispatchResult(response=await self._pools.handle_login(command))
+        if isinstance(command, PoolLoginAddCommand):
+            return _DispatchResult(response=await self._pools.handle_add(command))
+        if isinstance(command, PoolLoginRemoveCommand):
+            return _DispatchResult(response=await self._pools.handle_remove(command))
         if isinstance(command, VerCommand):
             return _DispatchResult(response=self._misc.handle_ver())
         if isinstance(command, PingCommand):

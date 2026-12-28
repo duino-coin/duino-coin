@@ -30,6 +30,11 @@ from duco_server.gateway.protocol import (
     BalanceCommand,
     ChangePasswordCommand,
     LoginCommand,
+    PoolLoginAddCommand,
+    PoolLoginAddPayload,
+    PoolLoginCommand,
+    PoolLoginPayload,
+    PoolLoginRemoveCommand,
     RegisterCommand,
     SendCommand,
     TransactionsCommand,
@@ -192,6 +197,30 @@ class FakeHistory:
 
 
 @dataclass
+class FakePools:
+    """Pool handler fake recording login and management calls."""
+
+    login_response: str = "LoginOK"
+    add_response: str = "LoginOK"
+    remove_response: str = "DeletedOK"
+    login_calls: list[PoolLoginCommand] = field(default_factory=list)
+    add_calls: list[PoolLoginAddCommand] = field(default_factory=list)
+    remove_calls: list[PoolLoginRemoveCommand] = field(default_factory=list)
+
+    async def handle_login(self, command: PoolLoginCommand) -> str:
+        self.login_calls.append(command)
+        return self.login_response
+
+    async def handle_add(self, command: PoolLoginAddCommand) -> str:
+        self.add_calls.append(command)
+        return self.add_response
+
+    async def handle_remove(self, command: PoolLoginRemoveCommand) -> str:
+        self.remove_calls.append(command)
+        return self.remove_response
+
+
+@dataclass
 class FakeConnectionLimiter:
     """Connection limiter fake recording acquire/release calls."""
 
@@ -301,6 +330,7 @@ def _make_server(
     balance: FakeBalance | None = None,
     send: FakeSend | None = None,
     history: FakeHistory | None = None,
+    pools: FakePools | None = None,
     limiter: FakeConnectionLimiter | None = None,
     idle_timeout: float = 1.0,
     command_timeout: float = 1.0,
@@ -311,6 +341,7 @@ def _make_server(
     balance_handler = balance or FakeBalance()
     send_handler = send or FakeSend()
     history_handler = history or FakeHistory()
+    pool_handler = pools or FakePools()
     connection_limiter = limiter or FakeConnectionLimiter()
     server = GatewayServer(
         auth=auth_handler,  # type: ignore[arg-type]
@@ -318,6 +349,7 @@ def _make_server(
         balance=balance_handler,  # type: ignore[arg-type]
         send=send_handler,  # type: ignore[arg-type]
         history=history_handler,  # type: ignore[arg-type]
+        pools=pool_handler,  # type: ignore[arg-type]
         misc=MiscHandler(server_ver="2.0.0", motd="Welcome"),
         connection_limiter=connection_limiter,  # type: ignore[arg-type]
         host="127.0.0.1",
@@ -431,7 +463,8 @@ async def test_legacy_command_responses_and_unsupported_fallback() -> None:
         [
             b"JOB,alice\n",
             b"DISC,alice,pass\n",
-            b"PoolLoginRemove,secret,pool-1\n",
+            b'PoolSync,{"blocks":{"blockIncrease":1},"cpu":1,"ram":1,'
+            b'"connections":1,"post":false}\n',
         ]
     )
     writer = FakeWriter()
@@ -444,6 +477,49 @@ async def test_legacy_command_responses_and_unsupported_fallback() -> None:
         "NO,Incorrect password",
         UNSUPPORTED_COMMAND_RESPONSE,
     ]
+
+
+async def test_pool_management_commands_are_dispatched() -> None:
+    pools = FakePools()
+    reader = FakeReader(
+        [
+            b'PoolLogin,{"host":"127.0.0.1","port":2811,'
+            b'"identifier":"pool-1","name":"Pool One","version":4}\n',
+            b'PoolLoginAdd,secret,{"host":"pool.example","port":2811,'
+            b'"identifier":"pool-1","name":"Pool One","hidden":true}\n',
+            b"PoolLoginRemove,secret,pool-1\n",
+        ]
+    )
+    writer = FakeWriter()
+    server, _, _, _ = _make_server(pools=pools)
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == ["LoginOK", "LoginOK", "DeletedOK"]
+    assert pools.login_calls == [
+        PoolLoginCommand(
+            payload=PoolLoginPayload(
+                host="127.0.0.1",
+                port=2811,
+                identifier="pool-1",
+                name="Pool One",
+                version=4.0,
+            )
+        )
+    ]
+    assert pools.add_calls == [
+        PoolLoginAddCommand(
+            password="secret",
+            payload=PoolLoginAddPayload(
+                host="pool.example",
+                port=2811,
+                identifier="pool-1",
+                name="Pool One",
+                hidden=True,
+            ),
+        )
+    ]
+    assert pools.remove_calls == [PoolLoginRemoveCommand(password="secret", identifier="pool-1")]
 
 
 async def test_registration_and_password_change_commands_are_dispatched() -> None:

@@ -23,6 +23,7 @@ def test_settings_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.database_url == "postgresql://duco:duco@localhost:5432/duco"
     assert settings.redis_url == "redis://localhost:6379/0"
     assert settings.hmac_secret.get_secret_value() == "super-secret"
+    assert settings.pool_password is None
     assert settings.server_ver == "2.0.0"
     assert settings.ports == "2806-2815"
     assert settings.log_level == "INFO"
@@ -93,6 +94,28 @@ def test_parse_ports_supports_ranges_lists_and_whitespace() -> None:
 def test_parse_ports_rejects_invalid_specs(spec: str) -> None:
     with pytest.raises(ValueError, match=r"PORTS|port"):
         parse_ports(spec)
+
+
+def test_settings_reads_pool_management_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://duco:duco@localhost:5432/duco")
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+    monkeypatch.setenv("HMAC_SECRET", "super-secret")
+    monkeypatch.setenv("POOL_PASSWORD", "pool-secret")
+    settings = Settings(_env_file=None)
+    assert settings.pool_password is not None
+    assert settings.pool_password.get_secret_value() == "pool-secret"
+    assert "pool-secret" not in repr(settings)
+
+
+def test_settings_rejects_empty_pool_management_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://duco:duco@localhost:5432/duco")
+    monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
+    monkeypatch.setenv("HMAC_SECRET", "super-secret")
+    monkeypatch.setenv("POOL_PASSWORD", "")
+    with pytest.raises(ValidationError, match="POOL_PASSWORD"):
+        Settings(_env_file=None)
 
 
 def test_settings_rejects_invalid_ports(monkeypatch: pytest.MonkeyPatch) -> None:

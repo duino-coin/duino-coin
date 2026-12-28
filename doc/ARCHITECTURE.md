@@ -137,8 +137,16 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
     it returns mismatch without modifying the stored hash. Banned accounts are rejected
     after verification, and invalid new passwords return `NO,Invalid password`.
   - `DISC`: authenticated admin only.
-  - `PoolSync`, `PoolLogin`, `PoolLoginAdd`, `PoolLoginRemove`: HMAC/mTLS authentication,
-    Pydantic payload validation, idempotent rewards.
+  - `PoolLogin`: `PoolHandler` rejects protocol versions below `0.3` with `LoginFailed`,
+    refreshes an existing pool's `host`/`ip`/`port`, sets `status = 'True'` and resets
+    `connections = 0` through `PoolsRepository.login_pool`, and returns legacy `LoginOK`
+    or `NO,Identifier not found`.
+  - `PoolLoginAdd`, `PoolLoginRemove`: shared-secret-protected pool list management.
+    `POOL_PASSWORD` is compared with `hmac.compare_digest`; when unset these commands
+    return `NO,Pool management disabled`. Add inserts a pool and returns `LoginOK` or
+    `NO,Identifier already exists`; remove deletes it and returns `DeletedOK` or
+    `NO,Identifier not found`. Wrong secrets return `NO,Password Incorrect`.
+  - `PoolSync`: not implemented yet; returns `NO,Unsupported command`.
   - `JOB`, `DISC`: keep protocol-compatible responses so existing clients are not
     broken (`BAD,Update your miner`, `NO,Incorrect password`); other unimplemented
     commands return `NO,Unsupported command` instead of silently dropping the
@@ -193,6 +201,11 @@ Pure, testable logic with no network, Redis or SQL dependencies:
   is stored as `INET` when parseable and `NULL` otherwise. It also provides
   `get_recent_for_user(username, limit)`, selecting explicit history columns
   (`ts, username, delta, recipient, memo, tx_hash`) ordered by `id DESC`.
+  `pools.py` provides `add_pool` (`INSERT ... ON CONFLICT (identifier) DO NOTHING
+  RETURNING identifier`), `login_pool` (updates host/IP/port, marks the pool online and
+  clears connections) and `remove_pool` (`DELETE ... RETURNING identifier`). Pool hosts
+  are stored verbatim in `pools.host`; `pools.ip` is populated only when the host parses
+  as an IP address.
 - `mailer.py`: queued email delivery, templates loaded once, credentials from the
   environment.
 
@@ -221,14 +234,17 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 | `SERVER_VER` | Version announced to clients |
 | `PORTS` | Protocol ports (`2806-2815`); comma-separated ports and inclusive ranges are validated and parsed by `parse_ports` |
 | `HMAC_SECRET` | Pool payload signing key |
+| `POOL_PASSWORD` | Optional shared secret for `PoolLoginAdd`/`PoolLoginRemove`; pool list management is disabled when unset |
 | `SMTP_*`, `DUCO_EMAIL`, `DUCO_EMAIL_PASS` | Outgoing mail |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | OAuth if needed |
 | `LOG_LEVEL` | Log level |
 
 No secret has a default value; `.env` is local only, ignored by git and `600` permissions.
-`DATABASE_URL` must contain a non-empty password: settings loading and migrations fail fast
-otherwise, and Docker Compose refuses to start PostgreSQL when `POSTGRES_PASSWORD` is unset
-or empty. Invalid `PORTS` specs fail during settings validation.
+`POOL_PASSWORD` is optional, but if present it must be non-empty; leaving it unset disables
+the password-protected pool management commands. `DATABASE_URL` must contain a non-empty
+password: settings loading and migrations fail fast otherwise, and Docker Compose refuses
+to start PostgreSQL when `POSTGRES_PASSWORD` is unset or empty. Invalid `PORTS` specs fail
+during settings validation.
 
 `main.py` is the gateway process entrypoint (`python -m duco_server.main`):
 `GatewayApplication.create` connects PostgreSQL and Redis, builds the repository, session,
@@ -503,6 +519,13 @@ PostgreSQL keeps `rig_verified BOOLEAN` as the parsed state and adds:
 
 The ETL maps `yes...` → `TRUE`, `no...`/`No`/`NULL` → `FALSE`, and extracts the timestamp
 and actor from both `@` and comma formats.
+
+### 5.6 Pool host metadata (migration `0004_pool_host`)
+
+Legacy `PoolList.ip` is a text field that may contain either an IP address or a hostname.
+PostgreSQL keeps the normalized `pools.ip INET` column for parseable addresses and adds
+`pools.host TEXT` to preserve the exact value reported by `PoolLogin`/`PoolLoginAdd`.
+`host` remains nullable so existing ETL rows are untouched until the next pool login.
 
 ---
 
