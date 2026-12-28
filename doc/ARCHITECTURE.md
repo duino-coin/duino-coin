@@ -97,6 +97,16 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
 - `ratelimit.py`: atomic Lua token bucket per IP (60 burst, 1 token/s) and per user
   (30 burst, 0.5 token/s), plus an atomic per-IP concurrent connection limit (20 default,
   24 h crash-cleanup TTL). Results expose `allowed`, `remaining` and `retry_after_seconds`.
+  - **Why Lua**: both limits are read-modify-write operations (`HMGET` tokens/timestamp,
+    refill calculation, compare/subtract, `HSET`/`EXPIRE`; and `INCR`, compare with max,
+    `DECR` on rejection). With multiple gateway replicas, doing these steps from Python
+    would allow two clients to read the same state before either writes, so both could
+    pass an exhausted bucket or exceed the concurrent connection limit.
+  - Redis executes a Lua script atomically in its single-threaded command loop: no other
+    client command can interleave between the read, the decision and the write. This
+    also performs each check in one round trip, without optimistic `WATCH`/`MULTI`
+    retry loops. The scripts are short, deterministic and touch only the single key
+    passed through `KEYS[1]`; they perform no external I/O.
 
 ### 3.2 Domain (`domain/`)
 
