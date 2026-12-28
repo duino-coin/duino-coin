@@ -76,8 +76,10 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
 - Stateless `asyncio` process(es), horizontally scalable behind Caddy or `SO_REUSEPORT`.
 - `asyncio.start_server` with configurable native TLS, read limits, idle and per-command
   timeouts, backpressure and graceful shutdown on `SIGTERM`.
-- Strict line parser (`protocol.py`): maximum 2048 bytes, maximum field count, typed
-  commands and typed errors. Structured payloads are JSON validated with Pydantic.
+- Strict line parser (`protocol.py`): UTF-8 only, maximum 2048 bytes, maximum 8 fields,
+  control characters rejected, typed command dataclasses and `ProtocolErrorCode` errors.
+  Structured `Pool*` payloads are JSON validated with frozen Pydantic models that forbid
+  unknown fields; `GTXL` limits are capped at 15 transactions for legacy compatibility.
 - Handlers:
   - `VER`, `PING`, `MOTD`.
   - `LOGI`: bcrypt in threadpool + atomic Redis rate limit + session token creation.
