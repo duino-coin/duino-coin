@@ -9,24 +9,31 @@ import logging
 import os
 import sqlite3
 import tempfile
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Final
 
 from duco_server.config import get_admin_settings
 from duco_server.infra.db import Database
-from duco_server.infra.repos.blocks import BlockExportRow, BlocksRepository
+from duco_server.infra.repos.blocks import (
+    BlockExportRow,
+    BlocksRepository,
+    ChainState,
+)
 from duco_server.infra.repos.miner_sessions import MinerSessionRepository, MinerSnapshot
 from duco_server.infra.repos.pools import PoolExportRow, PoolsRepository
+from duco_server.infra.repos.prices import PriceRepository
 from duco_server.infra.repos.transactions import (
     TransactionExportRow,
     TransactionRepository,
 )
 from duco_server.infra.repos.users import (
     BalanceExportRow,
+    UserApiStats,
     UserRepository,
 )
 
@@ -41,6 +48,31 @@ FOUND_BLOCKS_FILENAME: Final = "foundBlocks.json"
 BALANCES_FILENAME: Final = "balances.json"
 TRANSACTIONS_JSON_FILENAME: Final = "transactions.json"
 BANNED_FILENAME: Final = "banned.txt"
+API_JSON_FILENAME: Final = "api.json"
+PRICES_JSON_FILENAME: Final = "prices.json"
+LEGACY_PRICE_KEYS: Final = (
+    "xmg",
+    "bch",
+    "trx",
+    "nano",
+    "sunswap",
+    "nodes",
+    "furim",
+    "pancake",
+    "sushi",
+    "max",
+)
+MINER_DISTRIBUTION_KEYS: Final = (
+    "GPU",
+    "CPU",
+    "RPi",
+    "Phone",
+    "Web",
+    "ESP32",
+    "ESP8266",
+    "Arduino",
+    "Other",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +265,150 @@ def build_transactions_json(
     return payload
 
 
+def build_prices_json(prices: Mapping[str, Decimal]) -> dict[str, float]:
+    """Build the rounded legacy `config/prices.json` asset mapping."""
+    payload: dict[str, float] = {key: 0.0 for key in LEGACY_PRICE_KEYS}
+    for asset, price in prices.items():
+        payload[asset] = round(float(price), 6)
+    if "max" not in prices:
+        payload["max"] = round(
+            max((value for key, value in payload.items() if key != "max"), default=0.0),
+            6,
+        )
+    return dict(sorted(payload.items()))
+
+
+def _scientific_prefix(
+    symbol: str,
+    value: float,
+    accuracy: int,
+    *,
+    giga: bool = False,
+) -> str:
+    if value >= 900_000_000_000 and giga:
+        prefix = " T"
+        value /= 1_000_000_000_000
+    elif value >= 900_000_000 and giga:
+        prefix = " G"
+        value /= 1_000_000_000
+    elif value >= 900_000:
+        prefix = " M"
+        value /= 1_000_000
+    elif value >= 900:
+        prefix = " k"
+        value /= 1000
+    else:
+        prefix = " "
+    return f"{round(value, accuracy)}{prefix}{symbol}"
+
+
+def _classify_miner(miner: MinerSnapshot) -> tuple[str, float]:
+    software = (miner.software or "").upper()
+    identifier = (miner.identifier or "").upper()
+    if "AVR" in software or "I2C" in software or "ARDUINO" in software:
+        return "Arduino", 0.2
+    if "ESP32" in software:
+        return "ESP32", 0.4
+    if "ESP8266" in software:
+        return "ESP8266", 0.5
+    if "WEB" in software:
+        return "Web", 1.0
+    if "OPENCL" in software or "GPU" in software:
+        return "GPU", 50.0
+    if "ANDROID" in software or "PHONE" in software or "ROUTER" in software:
+        return "Phone", 0.25
+    if "PC" in software or "NONCE" in software or "DOCKER" in software:
+        if "RASPBERRY" in identifier or "PI" in identifier:
+            return "RPi", 1.75
+        return "CPU", 6.25
+    return "Other", 0.0
+
+
+def _server_version_value(value: str) -> float | str:
+    try:
+        return float(value)
+    except ValueError:
+        return value
+
+
+def build_api_json(
+    *,
+    server_version: str,
+    now: datetime,
+    miners: Sequence[MinerSnapshot],
+    prices: Mapping[str, Decimal],
+    stats: UserApiStats,
+    chain_state: ChainState,
+    banned: Sequence[str],
+) -> dict[str, object]:
+    """Build the aggregated legacy `api.json` server-status payload."""
+    price_payload = build_prices_json(prices)
+    banned_set = set(banned)
+    distribution: dict[str, int] = {key: 0 for key in MINER_DISTRIBUTION_KEYS}
+    total_hashrate = 0.0
+    ducos1_hashrate = 0.0
+    xxhash_hashrate = 0.0
+    net_wattage = 0.0
+    active_miners = 0
+    for miner in miners:
+        if miner.username in banned_set or miner.hashrate > 10_000_000:
+            continue
+        active_miners += 1
+        total_hashrate += miner.hashrate
+        if (miner.algorithm or "").upper() == "DUCO-S1":
+            ducos1_hashrate += miner.hashrate
+        else:
+            xxhash_hashrate += miner.hashrate
+        category, wattage = _classify_miner(miner)
+        distribution[category] += 1
+        net_wattage += wattage
+    distribution["All"] = sum(distribution.values())
+    aware_now = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
+    leaders = [f"{round(float(row.balance), 20)} DUCO - {row.username}" for row in stats.richest]
+    return {
+        "Duino-Coin Server API": "github.com/revoxhere/duino-coin",
+        "Server version": _server_version_value(server_version),
+        "Active connections": active_miners,
+        "Open threads": active_miners,
+        "Server CPU usage": 0.0,
+        "Server RAM usage": 0.0,
+        "Last update": aware_now.strftime("%d/%m/%Y %H:%M:%S (UTC)"),
+        "Last sync": int(aware_now.timestamp()),
+        "Net energy usage": _scientific_prefix("W", net_wattage, 2),
+        "Pool hashrate": _scientific_prefix("H/s", total_hashrate, 2),
+        "DUCO-S1 hashrate": _scientific_prefix(
+            "H/s",
+            ducos1_hashrate,
+            1,
+            giga=True,
+        ),
+        "XXHASH hashrate": _scientific_prefix(
+            "H/s",
+            xxhash_hashrate,
+            1,
+            giga=True,
+        ),
+        "Duco price": price_payload["max"],
+        "Duco price XMG": price_payload["xmg"],
+        "Duco price BCH": price_payload["bch"],
+        "Duco price TRX": price_payload["trx"],
+        "Duco price NANO": price_payload["nano"],
+        "Duco Node-S price": price_payload["nodes"],
+        "Duco Furim price": price_payload["furim"],
+        "Duco SunSwap price": price_payload["sunswap"],
+        "Duco PancakeSwap price": price_payload["pancake"],
+        "Duco SushiSwap price": price_payload["sushi"],
+        "Registered users": stats.registered_users,
+        "All-time mined DUCO": float(stats.total_balance),
+        "Current difficulty": 0,
+        "Mined blocks": chain_state.blocks,
+        "Last block hash": chain_state.last_block_hash,
+        "Kolka": {"Jailed": 0, "Banned": len(banned)},
+        "Miner distribution": distribution,
+        "Top 10 richest miners": leaders,
+    }
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
@@ -271,8 +447,10 @@ class ExporterWorker:
     pools: PoolsRepository
     blocks: BlocksRepository
     users: UserRepository
+    prices: PriceRepository
     output_dir: Path = Path("config")
     public_dir: Path = Path(".")
+    server_version: str = "2.0.0"
     interval_seconds: float = DEFAULT_EXPORT_INTERVAL_SECONDS
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
@@ -290,6 +468,9 @@ class ExporterWorker:
             block_rows = await self.blocks.list_for_export()
             balance_rows = await self.users.list_balances_for_export()
             banned_rows = await self.users.list_banned_usernames()
+            user_stats = await self.users.get_api_stats()
+            chain_state = await self.blocks.get_chain_state()
+            price_rows = await self.prices.latest_prices()
             directory = self.output_dir
             public = self.public_dir
             await asyncio.to_thread(
@@ -326,6 +507,24 @@ class ExporterWorker:
                 write_banned_txt,
                 public / BANNED_FILENAME,
                 banned_rows,
+            )
+            await asyncio.to_thread(
+                write_json_atomic,
+                directory / PRICES_JSON_FILENAME,
+                build_prices_json(price_rows),
+            )
+            await asyncio.to_thread(
+                write_json_atomic,
+                public / API_JSON_FILENAME,
+                build_api_json(
+                    server_version=self.server_version,
+                    now=now,
+                    miners=miner_rows,
+                    prices=price_rows,
+                    stats=user_stats,
+                    chain_state=chain_state,
+                    banned=banned_rows,
+                ),
             )
         except Exception:
             logger.exception("failed to export REST API read-models")
@@ -382,15 +581,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-dir",
         type=Path,
         default=Path("config"),
-        help="directory where minerapi.db, transactions.db and pools_database.db are written",
+        help=(
+            "directory where minerapi.db, transactions.db, pools_database.db "
+            "and prices.json are written"
+        ),
     )
     parser.add_argument(
         "--public-dir",
         type=Path,
         default=Path("."),
         help=(
-            "directory where foundBlocks.json, balances.json, transactions.json "
-            "and banned.txt are written"
+            "directory where api.json, foundBlocks.json, balances.json, "
+            "transactions.json and banned.txt are written"
         ),
     )
     return parser
@@ -407,8 +609,10 @@ async def run_exporter_worker(args: argparse.Namespace) -> int:
             pools=PoolsRepository(database),
             blocks=BlocksRepository(database),
             users=UserRepository(database),
+            prices=PriceRepository(database),
             output_dir=args.output_dir,
             public_dir=args.public_dir,
+            server_version=settings.server_ver,
             interval_seconds=args.interval,
         )
         if args.once:

@@ -35,6 +35,15 @@ class BalanceExportRow:
     balance: Decimal
 
 
+@dataclass(frozen=True, slots=True)
+class UserApiStats:
+    """Aggregated account figures embedded in `api.json`."""
+
+    registered_users: int
+    total_balance: Decimal
+    richest: tuple[BalanceExportRow, ...]
+
+
 class CreateUserOutcome(StrEnum):
     """Result of attempting to insert a new user account."""
 
@@ -153,6 +162,34 @@ class UserRepository:
                 balance=Decimal(str(row["balance"])),
             )
             for row in rows
+        )
+
+    async def get_api_stats(self, *, limit: int = 10) -> UserApiStats:
+        """Return registered-user count, total balance and richest accounts."""
+        if limit <= 0:
+            raise ValueError("richest user limit must be positive")
+        async with self._database.acquire() as connection:
+            totals = await connection.fetchrow(
+                "SELECT COUNT(*) AS registered_users, "
+                "COALESCE(SUM(balance), 0) AS total_balance "
+                "FROM users"
+            )
+            rows = await connection.fetch(
+                "SELECT username, balance FROM users ORDER BY balance DESC, username LIMIT $1",
+                limit,
+            )
+        if totals is None:
+            raise RuntimeError("user aggregate query returned no row")
+        return UserApiStats(
+            registered_users=int(totals["registered_users"]),
+            total_balance=Decimal(str(totals["total_balance"])),
+            richest=tuple(
+                BalanceExportRow(
+                    username=str(row["username"]),
+                    balance=Decimal(str(row["balance"])),
+                )
+                for row in rows
+            ),
         )
 
     async def list_banned_usernames(self) -> tuple[str, ...]:

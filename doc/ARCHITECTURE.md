@@ -237,9 +237,12 @@ Pure, testable logic with no network, Redis or SQL dependencies:
   `ip_addr`), and `pools.list_for_export` selects pools in legacy `PoolList` columns
   (`ip` falls back from `host` to the normalized `inet`, `lastsync` is UTC epoch seconds).
   `blocks.list_for_export` returns `(hash, ts, finder, amount)` ordered by time for the
-  public `foundBlocks.json` feed. `users.list_balances_for_export` selects positive
-  balances richest-first for `balances.json`, and `users.list_banned_usernames` returns
-  banned usernames sorted for `banned.txt`.
+  public `foundBlocks.json` feed, and `blocks.get_chain_state` returns the `chain_state`
+  block count/last hash for `api.json`. `users.list_balances_for_export` selects positive
+  balances richest-first for `balances.json`, `users.list_banned_usernames` returns banned
+  usernames sorted for `banned.txt`, and `users.get_api_stats` returns registered count,
+  total balance and the richest accounts. `prices.latest_prices` selects the newest
+  `price_history` row per asset with `DISTINCT ON (asset) ... ORDER BY asset, day DESC`.
 - `mailer.py`: queued email delivery, templates loaded once, credentials from the
   environment.
 
@@ -251,7 +254,7 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 |---|---|
 | `prices.py` | `DucoPriceFetcher` fetches DUCO exchange rates + CoinGecko prices concurrently with `httpx` (timeout 15 s), optionally Magi statistics and TronScan SunSwap balances (`TRONSCAN_API_KEY` header), and an optional legacy `chain_prices.json`; `PriceWorker.run_once` upserts the UTC day into `price_history`, and `run_forever` repeats every 5 min. CLI: `python -m duco_server.workers.prices [--once] [--interval SECONDS] [--chain-prices PATH]` |
 | `miner_registry.py` | `MinerRegistryWorker.touch` validates a `MinerHeartbeat` through the domain and upserts `miner_sessions` with `last_seen`/`expires_at = now + TTL` (default 120 s), then caches the JSON snapshot at `miner:{threadid}` with the same TTL; Redis cache failures are logged without failing the heartbeat. `run_once` deletes expired `miner_sessions` rows and their Redis keys, `run_forever` sweeps every `--interval` seconds (default 60 s) and logs sweep errors without exiting. CLI: `python -m duco_server.workers.miner_registry [--once] [--interval SECONDS]` |
-| `exporter.py` | `ExporterWorker` materializes SQLite read-models under `--output-dir` (default `config/`): `minerapi.db :: Miners` from unexpired `miner_sessions`, `transactions.db :: Transactions` from all movements (absolute `delta` as legacy positive `amount`), and `pools_database.db :: PoolList`. Each table lives in a WAL-mode SQLite file and is replaced inside one `BEGIN IMMEDIATE` transaction, so REST readers see either the previous or the new snapshot. Under `--public-dir` (default `.`) it atomically writes legacy public feeds (`tmp` + `os.replace`): `foundBlocks.json` (hash-keyed `Date`/`Time`/`Finder`/`Amount generated`), `balances.json` (username → `"<rounded> DUCO"` for positive balances, richest first), `transactions.json` (hash-keyed `Date`/`Time`/`Sender`/`Recipient`/`Amount`), and `banned.txt` (one banned username per line). `run_once` returns row counts or `None` on failure (logging the error); `run_forever` repeats every `--interval` seconds (default 10 s). CLI: `python -m duco_server.workers.exporter [--once] [--interval SECONDS] [--output-dir PATH] [--public-dir PATH]` |
+| `exporter.py` | `ExporterWorker` materializes SQLite read-models under `--output-dir` (default `config/`): `minerapi.db :: Miners` from unexpired `miner_sessions`, `transactions.db :: Transactions` from all movements (absolute `delta` as legacy positive `amount`), and `pools_database.db :: PoolList`. Each table lives in a WAL-mode SQLite file and is replaced inside one `BEGIN IMMEDIATE` transaction, so REST readers see either the previous or the new snapshot. Under `--output-dir` it also writes `prices.json` (latest asset prices rounded to 6 decimals, legacy default keys filled with `0.0`, `max` derived when absent). Under `--public-dir` (default `.`) it atomically writes legacy public feeds (`tmp` + `os.replace`): `api.json` (server version from `SERVER_VER`, active miners/threads, hashrates, energy estimate, miner distribution, prices, registered/total DUCO, chain state, Kolka banned count and top-10 richest), `foundBlocks.json` (hash-keyed `Date`/`Time`/`Finder`/`Amount generated`), `balances.json` (username → `"<rounded> DUCO"` for positive balances, richest first), `transactions.json` (hash-keyed `Date`/`Time`/`Sender`/`Recipient`/`Amount`), and `banned.txt` (one banned username per line). `run_once` returns row counts or `None` on failure (logging the error); `run_forever` repeats every `--interval` seconds (default 10 s). CLI: `python -m duco_server.workers.exporter [--once] [--interval SECONDS] [--output-dir PATH] [--public-dir PATH]` |
 | `backups.py` | `BackupWorker` plans a weekly full backup on Sunday (`weekday() == 6`) and daily incremental backups otherwise, building argv tuples for `pgbackrest --stanza=... --type=full|incr backup` or `wal-g backup-push <PGDATA>` (WAL-G ignores `--kind` and derives deltas from its env configuration; `BACKUP_PGDATA` is required). Commands run through `asyncio.create_subprocess_exec` without a shell and capture stdout/stderr with a 1 h timeout (`SubprocessBackupRunner`). `run_once` returns a `BackupOutcome` (or `None` if execution could not start); `run_forever` repeats every `--interval` seconds (default 24 h). CLI: `python -m duco_server.workers.backups [--once] [--kind auto|full|incr] [--interval SECONDS] [--tool pgbackrest|wal-g] [--stanza STANZA] [--pgdata PATH] [--binary PATH]` |
 | `promo.py` | Promotional emails through a rate-limited queue |
 | `alts.py` | Alt-account checks asynchronously/queued |
@@ -440,9 +443,10 @@ client ──CHGP,old,new (session)──▶ gateway
   lost). Redis cleanup failures are logged without restoring deleted database rows.
 - `exporter.py` dumps the current snapshot to `minerapi.db` (`Miners`), plus
   `transactions.db` (`Transactions`) and `pools_database.db` (`PoolList`), and the public
-  feeds `foundBlocks.json`, `balances.json`, `transactions.json` and `banned.txt` each
-  cycle. The aggregated `api.json`, `config/prices.json`, notices and `jailed.json`
-  remain separate slices.
+  feeds `api.json`, `foundBlocks.json`, `balances.json`, `transactions.json` and
+  `banned.txt`, plus `config/prices.json`, each cycle. Server CPU/RAM usage, current
+  network difficulty and jail counts are not stored in PostgreSQL yet and are emitted as
+  `0.0`/`0`; notices and `jailed.json` remain separate slices.
 
 ### 4.8 Prices
 
@@ -672,12 +676,12 @@ remains unchanged, the master server provides two interfaces:
    | `foundBlocks.json`, `balances.json`, `transactions.json` | Public feeds |
    | `config/notices/*.json`, `banned.txt`, `jailed.json` | Notice and moderation lists |
 
-   Implemented so far: `config/minerapi.db`, `config/transactions.db`,
-   `config/pools_database.db` (WAL-mode SQLite snapshots), plus `foundBlocks.json`,
-   `balances.json`, `transactions.json` and `banned.txt` (atomic `tmp` + `os.replace`
-   writes), produced by `python -m duco_server.workers.exporter`. The aggregated
-   `api.json`, `config/prices.json`, `config/notices/*.json` and `jailed.json` remain to
-   be implemented.
+   Implemented: `config/minerapi.db`, `config/transactions.db`,
+   `config/pools_database.db` (WAL-mode SQLite snapshots), plus `api.json`,
+   `config/prices.json`, `foundBlocks.json`, `balances.json`, `transactions.json` and
+   `banned.txt` (atomic `tmp` + `os.replace` writes), produced by
+   `python -m duco_server.workers.exporter`. `config/notices/*.json` and `jailed.json`
+   remain to be implemented.
 
 2. **Compatibility facade** (`compat/Server.py`): re-exports the symbols the REST service
    imports (`DB_TIMEOUT`, `CONFIG_MINERAPI`, `SERVER_VER`, `buy_finished_mail`,

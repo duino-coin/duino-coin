@@ -13,22 +13,26 @@ from typing import Any
 
 import pytest
 
-from duco_server.infra.repos.blocks import BlockExportRow
+from duco_server.infra.repos.blocks import BlockExportRow, ChainState
 from duco_server.infra.repos.miner_sessions import MinerSnapshot
 from duco_server.infra.repos.pools import PoolExportRow
 from duco_server.infra.repos.transactions import TransactionExportRow
-from duco_server.infra.repos.users import BalanceExportRow
+from duco_server.infra.repos.users import BalanceExportRow, UserApiStats
 from duco_server.workers.exporter import (
+    API_JSON_FILENAME,
     BALANCES_FILENAME,
     BANNED_FILENAME,
     DEFAULT_EXPORT_INTERVAL_SECONDS,
     FOUND_BLOCKS_FILENAME,
     MINERAPI_FILENAME,
     POOLS_FILENAME,
+    PRICES_JSON_FILENAME,
     TRANSACTIONS_FILENAME,
     TRANSACTIONS_JSON_FILENAME,
     ExporterWorker,
+    build_api_json,
     build_parser,
+    build_prices_json,
     write_banned_txt,
     write_json_atomic,
     write_minerapi_db,
@@ -246,11 +250,17 @@ class FakePools:
 @dataclass
 class FakeBlocks:
     rows: tuple[BlockExportRow, ...] = ()
+    chain_state: ChainState = field(
+        default_factory=lambda: ChainState(blocks=5, last_block_hash="latest-hash")
+    )
     calls: int = 0
 
     async def list_for_export(self) -> tuple[BlockExportRow, ...]:
         self.calls += 1
         return self.rows
+
+    async def get_chain_state(self) -> ChainState:
+        return self.chain_state
 
 
 @dataclass
@@ -268,6 +278,32 @@ class FakeUsers:
         self.banned_calls += 1
         return self.banned
 
+    async def get_api_stats(self) -> UserApiStats:
+        return UserApiStats(
+            registered_users=2,
+            total_balance=Decimal("13.5"),
+            richest=self.balance_rows[:10],
+        )
+
+
+@dataclass
+class FakePrices:
+    rows: dict[str, Decimal] = field(
+        default_factory=lambda: {
+            "xmg": Decimal("0.00025"),
+            "bch": Decimal("0.00003"),
+            "trx": Decimal("0.00008"),
+            "nano": Decimal("0.00001"),
+            "sunswap": Decimal("0.00001"),
+            "max": Decimal("0.00025"),
+        }
+    )
+    calls: int = 0
+
+    async def latest_prices(self) -> dict[str, Decimal]:
+        self.calls += 1
+        return self.rows
+
 
 def _worker(
     output_dir: Path,
@@ -277,6 +313,7 @@ def _worker(
     pools: FakePools | None = None,
     blocks: FakeBlocks | None = None,
     users: FakeUsers | None = None,
+    prices: FakePrices | None = None,
     interval_seconds: float = DEFAULT_EXPORT_INTERVAL_SECONDS,
 ) -> ExporterWorker:
     return ExporterWorker(
@@ -285,6 +322,7 @@ def _worker(
         pools=pools or FakePools(rows=(POOL,)),  # type: ignore[arg-type]
         blocks=blocks or FakeBlocks(rows=(BLOCK,)),  # type: ignore[arg-type]
         users=users or FakeUsers(balance_rows=(BALANCE,), banned=("mallory",)),  # type: ignore[arg-type]
+        prices=prices or FakePrices(),  # type: ignore[arg-type]
         output_dir=output_dir,
         public_dir=output_dir.parent,
         interval_seconds=interval_seconds,
@@ -346,6 +384,49 @@ async def test_exporter_run_once_writes_all_read_models(tmp_path: Path) -> None:
         }
     }
     assert (tmp_path / BANNED_FILENAME).read_text(encoding="utf-8") == "mallory\n"
+    prices = json.loads((config_dir / PRICES_JSON_FILENAME).read_text(encoding="utf-8"))
+    assert prices["xmg"] == 0.00025
+    assert prices["nodes"] == 0.0
+    assert prices["max"] == 0.00025
+    api = json.loads((tmp_path / API_JSON_FILENAME).read_text(encoding="utf-8"))
+    assert api["Server version"] == "2.0.0"
+    assert api["Active connections"] == 1
+    assert api["Mined blocks"] == 5
+    assert api["Last block hash"] == "latest-hash"
+    assert api["Registered users"] == 2
+    assert api["Kolka"] == {"Jailed": 0, "Banned": 1}
+    assert api["Miner distribution"]["Other"] == 1
+    assert api["Miner distribution"]["All"] == 1
+    assert api["Top 10 richest miners"] == ["12.5 DUCO - alice"]
+
+
+def test_api_and_prices_builders_cover_legacy_fields() -> None:
+    prices = build_prices_json({"xmg": Decimal("0.123456789")})
+    assert prices["xmg"] == 0.123457
+    assert prices["max"] == 0.123457
+    assert prices["bch"] == 0.0
+
+    miner = MINER
+    payload = build_api_json(
+        server_version="3.0",
+        now=NOW,
+        miners=(miner,),
+        prices={"xmg": Decimal("0.00025"), "max": Decimal("0.00025")},
+        stats=UserApiStats(
+            registered_users=3,
+            total_balance=Decimal("15.5"),
+            richest=(BALANCE,),
+        ),
+        chain_state=ChainState(blocks=7, last_block_hash="hash-7"),
+        banned=("eve",),
+    )
+    assert payload["Server version"] == 3.0
+    assert payload["Last update"] == "29/12/2026 12:00:00 (UTC)"
+    assert payload["Last sync"] == int(NOW.timestamp())
+    assert payload["All-time mined DUCO"] == 15.5
+    assert payload["Mined blocks"] == 7
+    assert payload["Duco price"] == 0.00025
+    assert payload["Kolka"] == {"Jailed": 0, "Banned": 1}
 
 
 def test_json_and_text_writers_replace_atomically_without_temp_leftovers(

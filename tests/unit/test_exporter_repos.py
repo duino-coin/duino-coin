@@ -14,6 +14,7 @@ from duco_server.infra.db import Database
 from duco_server.infra.repos.blocks import BlocksRepository
 from duco_server.infra.repos.miner_sessions import MinerSessionRepository
 from duco_server.infra.repos.pools import PoolsRepository
+from duco_server.infra.repos.prices import PriceRepository
 from duco_server.infra.repos.transactions import TransactionRepository
 from duco_server.infra.repos.users import UserRepository
 
@@ -23,11 +24,17 @@ class FakeConnection:
 
     def __init__(self) -> None:
         self.rows: list[dict[str, Any]] = []
+        self.row: dict[str, Any] | None = None
         self.fetch_calls: list[tuple[str, tuple[Any, ...]]] = []
+        self.fetchrow_calls: list[tuple[str, tuple[Any, ...]]] = []
 
     async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
         self.fetch_calls.append((query, args))
         return self.rows
+
+    async def fetchrow(self, query: str, *args: Any) -> dict[str, Any] | None:
+        self.fetchrow_calls.append((query, args))
+        return self.row
 
 
 class FakePool:
@@ -178,6 +185,65 @@ async def test_users_list_banned_usernames_returns_sorted_names() -> None:
     assert banned == ("mallory", "eve")
     query, args = connection.fetch_calls[0]
     assert "FROM users WHERE ban <> 0 ORDER BY username" in query
+    assert args == ()
+
+
+async def test_users_get_api_stats_returns_totals_and_richest() -> None:
+    database, connection = _database()
+    connection.row = {
+        "registered_users": 3,
+        "total_balance": Decimal("15.5000000000"),
+    }
+    connection.rows = [
+        {"username": "alice", "balance": Decimal("12.5000000000")},
+        {"username": "bob", "balance": Decimal("3.0000000000")},
+    ]
+
+    stats = await UserRepository(database).get_api_stats(limit=2)
+
+    assert stats.registered_users == 3
+    assert stats.total_balance == Decimal("15.5")
+    assert [(row.username, row.balance) for row in stats.richest] == [
+        ("alice", Decimal("12.5")),
+        ("bob", Decimal("3")),
+    ]
+    totals_query, totals_args = connection.fetchrow_calls[0]
+    assert "COALESCE(SUM(balance), 0)" in totals_query
+    assert totals_args == ()
+    query, args = connection.fetch_calls[0]
+    assert "ORDER BY balance DESC, username LIMIT $1" in query
+    assert args == (2,)
+
+
+async def test_prices_latest_prices_returns_latest_row_per_asset() -> None:
+    database, connection = _database()
+    connection.rows = [
+        {"asset": "bch", "price": Decimal("0.0000300000")},
+        {"asset": "xmg", "price": Decimal("0.0002500000")},
+    ]
+
+    prices = await PriceRepository(database).latest_prices()
+
+    assert prices == {
+        "bch": Decimal("0.00003"),
+        "xmg": Decimal("0.00025"),
+    }
+    query, args = connection.fetch_calls[0]
+    assert "SELECT DISTINCT ON (asset) asset, price" in query
+    assert "ORDER BY asset, day DESC" in query
+    assert args == ()
+
+
+async def test_blocks_get_chain_state_returns_counters() -> None:
+    database, connection = _database()
+    connection.row = {"blocks": 123, "last_block_hash": "latest-hash"}
+
+    state = await BlocksRepository(database).get_chain_state()
+
+    assert state.blocks == 123
+    assert state.last_block_hash == "latest-hash"
+    query, args = connection.fetchrow_calls[0]
+    assert "FROM chain_state WHERE one_row" in query
     assert args == ()
 
 

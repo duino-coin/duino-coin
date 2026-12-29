@@ -13,6 +13,16 @@ class PriceRepository:
     def __init__(self, database: Database) -> None:
         self._database = database
 
+    async def latest_prices(self) -> dict[str, Decimal]:
+        """Return the most recent stored price for every asset."""
+        async with self._database.acquire() as connection:
+            rows = await connection.fetch(
+                "SELECT DISTINCT ON (asset) asset, price "
+                "FROM price_history "
+                "ORDER BY asset, day DESC"
+            )
+        return {str(row["asset"]): Decimal(str(row["price"])) for row in rows}
+
     async def upsert_prices(
         self,
         prices: Mapping[str, Decimal],
