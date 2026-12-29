@@ -88,6 +88,13 @@ python -m duco_server.workers.backups --interval 86400
 Commands are executed directly (no shell) with a one-hour timeout and captured output;
 `--kind full|incr|auto` overrides the weekday schedule for a single run.
 
+## REST compatibility facade
+
+`duco_server.compat.Server` re-exports the legacy path/version constants (`CONFIG_MINERAPI`,
+`CONFIG_TRANSACTIONS`, `API_JSON_URI`, `SERVER_VER`, ...) imported by `app.py` without
+opening database/Redis connections on import. Legacy moderation/mail hooks are safe
+no-ops that log a warning and return `False`.
+
 ## Contributing
 Contributions are welcome! If you'd like to help improve Duino-Coin, please check out our [Contribution Guide](CONTRIBUTING.md).
 

@@ -686,7 +686,11 @@ remains unchanged, the master server provides two interfaces:
 2. **Compatibility facade** (`compat/Server.py`): re-exports the symbols the REST service
    imports (`DB_TIMEOUT`, `CONFIG_MINERAPI`, `SERVER_VER`, `buy_finished_mail`,
    `CONFIG_PRICES_DB`, `CONFIG_TRANSACTIONS`, `API_JSON_URI`, `temporary_ban`,
-   `CONFIG_LIMITS`, `CONFIG_ALTS`...) with no heavy side effects on import.
+   `CONFIG_LIMITS`, `CONFIG_ALTS`, plus database/jail/whitelist path constants) with no
+   heavy side effects on import: no database, Redis, network or subprocess connection is
+   opened. Legacy hooks `temporary_ban`, `perm_ban` and `buy_finished_mail` are safe
+   compatibility no-ops that log a warning and return `False` (no shell firewall commands
+   or SMTP delivery are performed).
 
 The contract is verified by `tests/contract/test_app_compat.py`, which starts an unmodified
 copy of `app.py` against generated files and checks its main endpoints.
