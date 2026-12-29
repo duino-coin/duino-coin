@@ -243,8 +243,14 @@ Pure, testable logic with no network, Redis or SQL dependencies:
   usernames sorted for `banned.txt`, and `users.get_api_stats` returns registered count,
   total balance and the richest accounts. `prices.latest_prices` selects the newest
   `price_history` row per asset with `DISTINCT ON (asset) ... ORDER BY asset, day DESC`.
-- `mailer.py`: queued email delivery, templates loaded once, credentials from the
-  environment.
+- `firewall.py`: csf-compatible IPv4/IPv6 ban backend used by the legacy facade.
+  Validates targets with `ipaddress`, honours the optional `config/whitelisted.txt`
+  whitelist, and executes `csf -td <ip>` / `csf -d <ip>` through `subprocess.run` with an
+  argv list, `shell=False` and a timeout; no raw shell interpolation.
+- `mailer.py`: direct authenticated SMTP delivery with reusable buy-confirmation
+  templates (`MailMessage`, `Mailer.from_settings`, STARTTLS on port 587 or SMTP_SSL on
+  port 465). Credentials come from `SMTP_*` or legacy `DUCO_EMAIL`/`DUCO_EMAIL_PASS`;
+  header values are validated against injection and template values are HTML-escaped.
 
 ### 3.4 Workers (`workers/`)
 
@@ -282,6 +288,10 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 | `BACKUP_STANZA` | pgBackRest stanza name (default `duco`) |
 | `BACKUP_PGDATA` | PostgreSQL data directory, required for `wal-g` |
 | `BACKUP_BINARY` | Optional path overriding the tool executable |
+| `FIREWALL_BINARY` | csf-compatible firewall executable (default `csf`) |
+| `FIREWALL_TIMEOUT_SECONDS` | Firewall command timeout (default 10 s) |
+| `FIREWALL_WHITELIST_PATH` | IP whitelist file (default `config/whitelisted.txt`) |
+| `SMTP_TIMEOUT_SECONDS` | SMTP connection timeout (default 15 s) |
 
 No secret has a default value; `.env` is local only, ignored by git and `600` permissions.
 `POOL_PASSWORD` and `ADMIN_PASSWORD` are optional, but if present they must be non-empty;
@@ -290,10 +300,12 @@ leaving them unset disables the corresponding password-protected management comm
 otherwise, and Docker Compose refuses to start PostgreSQL when `POSTGRES_PASSWORD` is unset
 or empty. Invalid `PORTS` specs fail during settings validation.
 
-`AdminSettings`/`get_admin_settings` load only `DATABASE_URL` and `REDIS_URL` for the
-admin CLI and TUI, so local administration does not require gateway-only secrets such as
-`HMAC_SECRET`. `BackupSettings`/`get_backup_settings` load only the `BACKUP_*` variables
-for the backup worker, which needs neither PostgreSQL credentials nor Redis.
+`AdminSettings`/`get_admin_settings` load only `DATABASE_URL` and `REDIS_URL` (plus
+optional `TRONSCAN_API_KEY`/`SERVER_VER`) for the admin CLI/TUI and exporter, so local
+tooling does not require gateway-only secrets such as `HMAC_SECRET`.
+`BackupSettings`/`get_backup_settings` load only the `BACKUP_*` variables for the backup
+worker. `FirewallSettings`/`get_firewall_settings` load `FIREWALL_*`, and
+`MailSettings`/`get_mail_settings` load `SMTP_*` plus `DUCO_EMAIL`/`DUCO_EMAIL_PASS`.
 
 `main.py` is the gateway process entrypoint (`python -m duco_server.main`):
 `GatewayApplication.create` connects PostgreSQL and Redis, builds the repository, session,
@@ -688,9 +700,12 @@ remains unchanged, the master server provides two interfaces:
    `CONFIG_PRICES_DB`, `CONFIG_TRANSACTIONS`, `API_JSON_URI`, `temporary_ban`,
    `CONFIG_LIMITS`, `CONFIG_ALTS`, plus database/jail/whitelist path constants) with no
    heavy side effects on import: no database, Redis, network or subprocess connection is
-   opened. Legacy hooks `temporary_ban`, `perm_ban` and `buy_finished_mail` are safe
-   compatibility no-ops that log a warning and return `False` (no shell firewall commands
-   or SMTP delivery are performed).
+   opened. Legacy hooks delegate to real backends lazily on call:
+   `temporary_ban`/`perm_ban` use `infra/firewall.py` (`csf -td`/`csf -d` via validated
+   argv, honouring the whitelist), and `buy_finished_mail` looks up the user's email in
+   PostgreSQL and sends the rendered purchase-finished message through
+   `infra/mailer.py` SMTP delivery. Errors/configuration gaps log a warning and return
+   `False`; successful delivery/ban returns `True`; whitelisted IPs return `False`.
 
 The contract is verified by `tests/contract/test_app_compat.py`, which starts an unmodified
 copy of `app.py` against generated files and checks its main endpoints.

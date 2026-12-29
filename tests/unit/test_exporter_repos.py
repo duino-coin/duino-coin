@@ -188,6 +188,20 @@ async def test_users_list_banned_usernames_returns_sorted_names() -> None:
     assert args == ()
 
 
+async def test_users_get_email_returns_address_or_none() -> None:
+    database, connection = _database()
+    connection.row = {"email": "alice@example.com"}
+
+    assert await UserRepository(database).get_email("alice") == "alice@example.com"
+    connection.row = {"email": None}
+    assert await UserRepository(database).get_email("alice") is None
+    connection.row = None
+    assert await UserRepository(database).get_email("missing") is None
+    query, args = connection.fetchrow_calls[0]
+    assert "SELECT email FROM users WHERE username = $1" in query
+    assert args == ("alice",)
+
+
 async def test_users_get_api_stats_returns_totals_and_richest() -> None:
     database, connection = _database()
     connection.row = {

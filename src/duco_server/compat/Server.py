@@ -7,10 +7,19 @@ hooks log and report that their external backends are not configured.
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from typing import Final
+from collections.abc import Callable, Coroutine
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING, Final
+
+if TYPE_CHECKING:
+    from duco_server.infra.firewall import Firewall
 
 logger = logging.getLogger(__name__)
+
+_firewall_backend: Firewall | None = None
+_mail_backend: Callable[[str, float], None] | None = None
 
 DB_TIMEOUT: Final = 5
 SERVER_VER: Final = 3.0
@@ -34,32 +43,88 @@ API_JSON_URI: Final = "api.json"
 CONFIG_JAIL_DUMP: Final = "jailed.json"
 
 
+def _get_firewall() -> Firewall:
+    global _firewall_backend
+    if _firewall_backend is None:
+        from duco_server.infra.firewall import Firewall
+
+        _firewall_backend = Firewall.from_environment()
+    return _firewall_backend
+
+
 def temporary_ban(ip: str) -> bool:
-    """Report a legacy temporary-ban request without invoking a shell backend."""
-    logger.warning(
-        "temporary_ban(%s) requested but no firewall backend is configured",
-        ip,
-    )
-    return False
+    """Temporarily ban an IP through the configured csf-compatible backend."""
+    try:
+        result = _get_firewall().temporary_ban(ip)
+    except Exception as exc:
+        logger.warning("temporary_ban(%s) failed: %s", ip, exc)
+        return False
+    if result:
+        logger.info("temporary_ban(%s) succeeded", ip)
+    return result
 
 
 def perm_ban(ip: str) -> bool:
-    """Report a legacy permanent-ban request without invoking a shell backend."""
-    logger.warning(
-        "perm_ban(%s) requested but no firewall backend is configured",
-        ip,
-    )
-    return False
+    """Permanently ban an IP through the configured csf-compatible backend."""
+    try:
+        result = _get_firewall().perm_ban(ip)
+    except Exception as exc:
+        logger.warning("perm_ban(%s) failed: %s", ip, exc)
+        return False
+    if result:
+        logger.info("perm_ban(%s) succeeded", ip)
+    return result
+
+
+def _run_lookup(coroutine: Coroutine[object, object, str | None]) -> str | None:
+    """Run the email lookup even when called inside an active event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coroutine)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(asyncio.run, coroutine)
+        return future.result()
+
+
+async def _lookup_user_email(username: str) -> str | None:
+    from duco_server.config import get_admin_settings
+    from duco_server.infra.db import Database
+    from duco_server.infra.repos.users import UserRepository
+
+    settings = get_admin_settings()
+    database = await Database.connect(settings.database_url)
+    try:
+        return await UserRepository(database).get_email(username)
+    finally:
+        await database.close()
+
+
+def _send_buy_finished_mail(username: str, amount: float) -> None:
+    from duco_server.infra.mailer import Mailer, MailError, build_buy_finished_message
+
+    recipient = _run_lookup(_lookup_user_email(username))
+    if not recipient:
+        raise MailError(f"no email address for user {username}")
+    Mailer.from_environment().send(build_buy_finished_message(recipient, username, amount))
+
+
+def _get_mail_backend() -> Callable[[str, float], None]:
+    global _mail_backend
+    if _mail_backend is None:
+        _mail_backend = _send_buy_finished_mail
+    return _mail_backend
 
 
 def buy_finished_mail(username: str, amount: float) -> bool:
-    """Report a legacy buy-confirmation mail request without sending email."""
-    logger.warning(
-        "buy_finished_mail(%s, %s) requested but mail delivery is not configured",
-        username,
-        amount,
-    )
-    return False
+    """Send the legacy purchase-finished email through the configured SMTP backend."""
+    try:
+        _get_mail_backend()(username, amount)
+    except Exception as exc:
+        logger.warning("buy_finished_mail(%s, %s) failed: %s", username, amount, exc)
+        return False
+    logger.info("buy_finished_mail(%s, %s) sent", username, amount)
+    return True
 
 
 __all__ = [

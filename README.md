@@ -92,8 +92,12 @@ Commands are executed directly (no shell) with a one-hour timeout and captured o
 
 `duco_server.compat.Server` re-exports the legacy path/version constants (`CONFIG_MINERAPI`,
 `CONFIG_TRANSACTIONS`, `API_JSON_URI`, `SERVER_VER`, ...) imported by `app.py` without
-opening database/Redis connections on import. Legacy moderation/mail hooks are safe
-no-ops that log a warning and return `False`.
+opening database/Redis connections on import. Legacy hooks delegate lazily to real
+backends: `temporary_ban`/`perm_ban` run `csf -td`/`csf -d` with validated argv (no shell,
+whitelist honoured; configure `FIREWALL_BINARY`), and `buy_finished_mail` looks up the
+user email in PostgreSQL and sends via SMTP (`SMTP_HOST`/`SMTP_PORT`/`SMTP_USER`/
+`SMTP_PASSWORD` or `DUCO_EMAIL`/`DUCO_EMAIL_PASS`). Failures log a warning and return
+`False`.
 
 ## Contributing
 Contributions are welcome! If you'd like to help improve Duino-Coin, please check out our [Contribution Guide](CONTRIBUTING.md).

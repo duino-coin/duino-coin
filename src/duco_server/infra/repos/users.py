@@ -137,6 +137,17 @@ class UserRepository:
             )
         return bool(exists)
 
+    async def get_email(self, username: str) -> str | None:
+        """Fetch a user's email address, returning None when missing or unset."""
+        async with self._database.acquire() as connection:
+            row = await connection.fetchrow(
+                "SELECT email FROM users WHERE username = $1",
+                username,
+            )
+        if row is None or row["email"] is None:
+            return None
+        return str(row["email"])
+
     async def get_balance(self, username: str) -> Decimal | None:
         """Fetch a user's balance, returning None when the account does not exist."""
         async with self._database.acquire() as connection:

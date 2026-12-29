@@ -174,3 +174,79 @@ class BackupSettings(BaseSettings):
 def get_backup_settings() -> BackupSettings:
     """Return the process-wide cached backup settings instance."""
     return BackupSettings()
+
+
+class FirewallSettings(BaseSettings):
+    """Settings for the legacy csf-compatible firewall backend."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    firewall_binary: str = "csf"
+    firewall_timeout_seconds: float = 10.0
+    firewall_whitelist_path: str = "config/whitelisted.txt"
+
+    @field_validator("firewall_binary", "firewall_whitelist_path")
+    @classmethod
+    def _paths_are_valid(cls, value: str) -> str:
+        if (
+            not value
+            or value.strip() != value
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)
+        ):
+            raise ValueError("firewall paths must be non-empty single lines")
+        return value
+
+    @field_validator("firewall_timeout_seconds")
+    @classmethod
+    def _timeout_is_positive(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("FIREWALL_TIMEOUT_SECONDS must be positive")
+        return value
+
+
+@lru_cache
+def get_firewall_settings() -> FirewallSettings:
+    """Return the process-wide cached firewall settings instance."""
+    return FirewallSettings()
+
+
+class MailSettings(BaseSettings):
+    """Settings for direct SMTP delivery of legacy notification emails."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    smtp_host: str | None = None
+    smtp_port: int = 587
+    smtp_user: str | None = None
+    smtp_password: SecretStr | None = None
+    duco_email: str | None = None
+    duco_email_pass: SecretStr | None = None
+    smtp_timeout_seconds: float = 15.0
+
+    @field_validator("smtp_port")
+    @classmethod
+    def _port_is_valid(cls, value: int) -> int:
+        if not 1 <= value <= 65535:
+            raise ValueError("SMTP_PORT must be between 1 and 65535")
+        return value
+
+    @field_validator("smtp_timeout_seconds")
+    @classmethod
+    def _timeout_is_positive(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("SMTP_TIMEOUT_SECONDS must be positive")
+        return value
+
+
+@lru_cache
+def get_mail_settings() -> MailSettings:
+    """Return the process-wide cached mail settings instance."""
+    return MailSettings()

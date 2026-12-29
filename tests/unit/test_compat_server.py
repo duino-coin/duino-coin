@@ -5,6 +5,29 @@ import logging
 import pytest
 
 from duco_server.compat import Server
+from duco_server.infra.firewall import FirewallError
+from duco_server.infra.mailer import MailError
+
+
+class FakeFirewall:
+    """Firewall fake recording ban hook calls."""
+
+    def __init__(self, *, result: bool = True, error: Exception | None = None) -> None:
+        self.result = result
+        self.error = error
+        self.calls: list[tuple[str, str]] = []
+
+    def temporary_ban(self, ip: str) -> bool:
+        self.calls.append(("temporary", ip))
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+    def perm_ban(self, ip: str) -> bool:
+        self.calls.append(("permanent", ip))
+        if self.error is not None:
+            raise self.error
+        return self.result
 
 
 def test_compat_server_exports_legacy_constants() -> None:
@@ -33,10 +56,52 @@ def test_compat_server_exports_legacy_constants() -> None:
         assert hasattr(Server, symbol)
 
 
-def test_compat_server_hooks_are_safe_noops(
+def test_compat_server_hooks_delegate_to_backends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    firewall = FakeFirewall()
+    mail_calls: list[tuple[str, float]] = []
+    monkeypatch.setattr(Server, "_firewall_backend", firewall)
+    monkeypatch.setattr(
+        Server,
+        "_mail_backend",
+        lambda username, amount: mail_calls.append((username, amount)),
+    )
+
+    assert Server.temporary_ban("192.0.2.1") is True
+    assert Server.perm_ban("192.0.2.2") is True
+    assert Server.buy_finished_mail("alice", 10.5) is True
+
+    assert firewall.calls == [("temporary", "192.0.2.1"), ("permanent", "192.0.2.2")]
+    assert mail_calls == [("alice", 10.5)]
+
+
+def test_compat_server_hooks_return_false_when_whitelisted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    firewall = FakeFirewall(result=False)
+    monkeypatch.setattr(Server, "_firewall_backend", firewall)
+
+    assert Server.temporary_ban("192.0.2.1") is False
+    assert Server.perm_ban("192.0.2.1") is False
+
+
+def test_compat_server_hooks_fail_closed_and_log(
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.WARNING, logger="duco_server.compat.Server")
+    monkeypatch.setattr(
+        Server,
+        "_firewall_backend",
+        FakeFirewall(error=FirewallError("firewall down")),
+    )
+
+    def failing_mail(username: str, amount: float) -> None:
+        del username, amount
+        raise MailError("smtp down")
+
+    monkeypatch.setattr(Server, "_mail_backend", failing_mail)
 
     assert Server.temporary_ban("192.0.2.1") is False
     assert Server.perm_ban("192.0.2.1") is False
