@@ -11,9 +11,11 @@ from typing import Any
 import pytest
 
 from duco_server.infra.db import Database
+from duco_server.infra.repos.blocks import BlocksRepository
 from duco_server.infra.repos.miner_sessions import MinerSessionRepository
 from duco_server.infra.repos.pools import PoolsRepository
 from duco_server.infra.repos.transactions import TransactionRepository
+from duco_server.infra.repos.users import UserRepository
 
 
 class FakeConnection:
@@ -121,6 +123,61 @@ async def test_transactions_list_for_export_maps_legacy_columns() -> None:
     assert row.ip_addr == "127.0.0.1"
     query, args = connection.fetch_calls[0]
     assert "FROM transactions ORDER BY id" in query
+    assert args == ()
+
+
+async def test_blocks_list_for_export_maps_found_blocks() -> None:
+    database, connection = _database()
+    ts = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    connection.rows = [
+        {
+            "hash": "block-hash",
+            "ts": ts,
+            "finder": "alice",
+            "amount": Decimal("10.5000000000"),
+        }
+    ]
+
+    rows = await BlocksRepository(database).list_for_export()
+
+    assert len(rows) == 1
+    assert rows[0].hash == "block-hash"
+    assert rows[0].ts == ts
+    assert rows[0].finder == "alice"
+    assert rows[0].amount == Decimal("10.5")
+    query, args = connection.fetch_calls[0]
+    assert "FROM blocks ORDER BY ts, hash" in query
+    assert args == ()
+
+
+async def test_users_list_balances_for_export_returns_positive_balances() -> None:
+    database, connection = _database()
+    connection.rows = [
+        {"username": "alice", "balance": Decimal("12.5000000000")},
+        {"username": "bob", "balance": Decimal("1.0000000000")},
+    ]
+
+    rows = await UserRepository(database).list_balances_for_export()
+
+    assert [(row.username, row.balance) for row in rows] == [
+        ("alice", Decimal("12.5")),
+        ("bob", Decimal("1")),
+    ]
+    query, args = connection.fetch_calls[0]
+    assert "WHERE balance > 0" in query
+    assert "ORDER BY balance DESC, username" in query
+    assert args == ()
+
+
+async def test_users_list_banned_usernames_returns_sorted_names() -> None:
+    database, connection = _database()
+    connection.rows = [{"username": "mallory"}, {"username": "eve"}]
+
+    banned = await UserRepository(database).list_banned_usernames()
+
+    assert banned == ("mallory", "eve")
+    query, args = connection.fetch_calls[0]
+    assert "FROM users WHERE ban <> 0 ORDER BY username" in query
     assert args == ()
 
 

@@ -27,6 +27,14 @@ class UserAdminRecord:
     version: int
 
 
+@dataclass(frozen=True, slots=True)
+class BalanceExportRow:
+    """Non-zero balance published in the public `balances.json` feed."""
+
+    username: str
+    balance: Decimal
+
+
 class CreateUserOutcome(StrEnum):
     """Result of attempting to insert a new user account."""
 
@@ -130,6 +138,30 @@ class UserRepository:
         if balance is None:
             return None
         return Decimal(str(balance))
+
+    async def list_balances_for_export(self) -> tuple[BalanceExportRow, ...]:
+        """Return positive balances ordered richest first for `balances.json`."""
+        async with self._database.acquire() as connection:
+            rows = await connection.fetch(
+                "SELECT username, balance FROM users "
+                "WHERE balance > 0 "
+                "ORDER BY balance DESC, username"
+            )
+        return tuple(
+            BalanceExportRow(
+                username=str(row["username"]),
+                balance=Decimal(str(row["balance"])),
+            )
+            for row in rows
+        )
+
+    async def list_banned_usernames(self) -> tuple[str, ...]:
+        """Return banned usernames for the public `banned.txt` moderation list."""
+        async with self._database.acquire() as connection:
+            rows = await connection.fetch(
+                "SELECT username FROM users WHERE ban <> 0 ORDER BY username"
+            )
+        return tuple(str(row["username"]) for row in rows)
 
     async def get_admin_record(self, username: str) -> UserAdminRecord | None:
         """Fetch balance and moderation state without exposing credentials."""

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
+import os
 import sqlite3
+import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -15,11 +18,16 @@ from typing import Final
 
 from duco_server.config import get_admin_settings
 from duco_server.infra.db import Database
+from duco_server.infra.repos.blocks import BlockExportRow, BlocksRepository
 from duco_server.infra.repos.miner_sessions import MinerSessionRepository, MinerSnapshot
 from duco_server.infra.repos.pools import PoolExportRow, PoolsRepository
 from duco_server.infra.repos.transactions import (
     TransactionExportRow,
     TransactionRepository,
+)
+from duco_server.infra.repos.users import (
+    BalanceExportRow,
+    UserRepository,
 )
 
 logger = logging.getLogger(__name__)
@@ -29,6 +37,10 @@ SQLITE_TIMEOUT_SECONDS: Final = 30.0
 MINERAPI_FILENAME: Final = "minerapi.db"
 TRANSACTIONS_FILENAME: Final = "transactions.db"
 POOLS_FILENAME: Final = "pools_database.db"
+FOUND_BLOCKS_FILENAME: Final = "foundBlocks.json"
+BALANCES_FILENAME: Final = "balances.json"
+TRANSACTIONS_JSON_FILENAME: Final = "transactions.json"
+BANNED_FILENAME: Final = "banned.txt"
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +50,9 @@ class ExportResult:
     miners: int
     transactions: int
     pools: int
+    blocks: int = 0
+    balances: int = 0
+    banned: int = 0
 
 
 @contextmanager
@@ -175,14 +190,89 @@ def write_pools_db(path: Path, rows: Sequence[PoolExportRow]) -> int:
     return len(rows)
 
 
+def _format_legacy_datetime(value: datetime) -> tuple[str, str]:
+    aware = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    return aware.strftime("%d/%m/%Y"), aware.strftime("%H:%M:%S")
+
+
+def build_found_blocks_json(rows: Sequence[BlockExportRow]) -> dict[str, object]:
+    """Build the legacy hash-keyed `foundBlocks.json` payload."""
+    payload: dict[str, object] = {}
+    for row in rows:
+        date_text, time_text = _format_legacy_datetime(row.ts)
+        payload[row.hash] = {
+            "Date": date_text,
+            "Time": time_text,
+            "Finder": row.finder,
+            "Amount generated": float(row.amount),
+        }
+    return payload
+
+
+def build_balances_json(rows: Sequence[BalanceExportRow]) -> dict[str, str]:
+    """Build the legacy username-keyed `balances.json` payload."""
+    return {row.username: f"{round(float(row.balance), 8)} DUCO" for row in rows if row.balance > 0}
+
+
+def build_transactions_json(
+    rows: Sequence[TransactionExportRow],
+) -> dict[str, object]:
+    """Build the legacy hash-keyed `transactions.json` payload."""
+    payload: dict[str, object] = {}
+    for row in rows:
+        timestamp = datetime.fromtimestamp(row.timestamp, UTC)
+        date_text, time_text = _format_legacy_datetime(timestamp)
+        key = row.tx_hash or str(row.id)
+        payload[key] = {
+            "Date": date_text,
+            "Time": time_text,
+            "Sender": row.username,
+            "Recipient": row.recipient or "",
+            "Amount": float(row.amount),
+        }
+    return payload
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary_path, path)
+    except Exception:
+        temporary_path.unlink(missing_ok=True)
+        raise
+
+
+def write_json_atomic(path: Path, payload: object) -> None:
+    """Write a JSON feed through a temporary file and atomic replace."""
+    _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def write_banned_txt(path: Path, usernames: Sequence[str]) -> None:
+    """Write the legacy newline-separated `banned.txt` moderation list."""
+    _atomic_write_text(path, "".join(f"{username}\n" for username in usernames))
+
+
 @dataclass(frozen=True, slots=True)
 class ExporterWorker:
-    """Periodically materialize PostgreSQL state into legacy SQLite read-models."""
+    """Periodically materialize PostgreSQL state into legacy REST read-models."""
 
     miners: MinerSessionRepository
     transactions: TransactionRepository
     pools: PoolsRepository
+    blocks: BlocksRepository
+    users: UserRepository
     output_dir: Path = Path("config")
+    public_dir: Path = Path(".")
     interval_seconds: float = DEFAULT_EXPORT_INTERVAL_SECONDS
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
 
@@ -191,13 +281,17 @@ class ExporterWorker:
             raise ValueError("exporter interval must be positive")
 
     async def run_once(self) -> ExportResult | None:
-        """Write all read-model snapshots, returning None on failure."""
+        """Write all read-model snapshots and public feeds, returning None on failure."""
         try:
             now = self.clock()
             miner_rows = await self.miners.list_active(now=now)
             transaction_rows = await self.transactions.list_for_export()
             pool_rows = await self.pools.list_for_export()
+            block_rows = await self.blocks.list_for_export()
+            balance_rows = await self.users.list_balances_for_export()
+            banned_rows = await self.users.list_banned_usernames()
             directory = self.output_dir
+            public = self.public_dir
             await asyncio.to_thread(
                 write_minerapi_db,
                 directory / MINERAPI_FILENAME,
@@ -213,6 +307,26 @@ class ExporterWorker:
                 directory / POOLS_FILENAME,
                 pool_rows,
             )
+            await asyncio.to_thread(
+                write_json_atomic,
+                public / FOUND_BLOCKS_FILENAME,
+                build_found_blocks_json(block_rows),
+            )
+            await asyncio.to_thread(
+                write_json_atomic,
+                public / BALANCES_FILENAME,
+                build_balances_json(balance_rows),
+            )
+            await asyncio.to_thread(
+                write_json_atomic,
+                public / TRANSACTIONS_JSON_FILENAME,
+                build_transactions_json(transaction_rows),
+            )
+            await asyncio.to_thread(
+                write_banned_txt,
+                public / BANNED_FILENAME,
+                banned_rows,
+            )
         except Exception:
             logger.exception("failed to export REST API read-models")
             return None
@@ -220,12 +334,19 @@ class ExporterWorker:
             miners=len(miner_rows),
             transactions=len(transaction_rows),
             pools=len(pool_rows),
+            blocks=len(block_rows),
+            balances=len(balance_rows),
+            banned=len(banned_rows),
         )
         logger.info(
-            "exported %d miners, %d transactions and %d pools",
+            "exported %d miners, %d transactions, %d pools, %d blocks, "
+            "%d balances and %d banned usernames",
             result.miners,
             result.transactions,
             result.pools,
+            result.blocks,
+            result.balances,
+            result.banned,
         )
         return result
 
@@ -244,7 +365,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the exporter argument parser."""
     parser = argparse.ArgumentParser(
         prog="python -m duco_server.workers.exporter",
-        description="Materialize legacy SQLite read-models for the REST API.",
+        description="Materialize legacy SQLite read-models and public JSON feeds for the REST API.",
     )
     parser.add_argument(
         "--once",
@@ -263,6 +384,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path("config"),
         help="directory where minerapi.db, transactions.db and pools_database.db are written",
     )
+    parser.add_argument(
+        "--public-dir",
+        type=Path,
+        default=Path("."),
+        help=(
+            "directory where foundBlocks.json, balances.json, transactions.json "
+            "and banned.txt are written"
+        ),
+    )
     return parser
 
 
@@ -275,7 +405,10 @@ async def run_exporter_worker(args: argparse.Namespace) -> int:
             miners=MinerSessionRepository(database),
             transactions=TransactionRepository(database),
             pools=PoolsRepository(database),
+            blocks=BlocksRepository(database),
+            users=UserRepository(database),
             output_dir=args.output_dir,
+            public_dir=args.public_dir,
             interval_seconds=args.interval,
         )
         if args.once:

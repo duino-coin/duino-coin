@@ -61,17 +61,17 @@ worker's sweep deletes expired database rows and their Redis cache entries.
 
 ## Exporter worker
 
-Materialize legacy SQLite read-models for the REST API (`config/minerapi.db`,
-`config/transactions.db`, `config/pools_database.db`) once or continuously:
+Materialize legacy SQLite read-models (`config/minerapi.db`, `config/transactions.db`,
+`config/pools_database.db`) and public feeds (`foundBlocks.json`, `balances.json`,
+`transactions.json`, `banned.txt`) once or continuously:
 
 ```bash
 python -m duco_server.workers.exporter --once
-python -m duco_server.workers.exporter --interval 10 --output-dir config
+python -m duco_server.workers.exporter --interval 10 --output-dir config --public-dir .
 ```
 
-Each snapshot table is replaced atomically inside a WAL-mode SQLite transaction:
-`Miners` contains unexpired miner sessions, `Transactions` contains absolute transfer
-amounts and UTC epoch timestamps, and `PoolList` preserves the legacy pool columns.
+Each SQLite table is replaced atomically inside a WAL-mode transaction, and each JSON or
+text feed is written through a temporary file and `os.replace`.
 
 ## Contributing
 Contributions are welcome! If you'd like to help improve Duino-Coin, please check out our [Contribution Guide](CONTRIBUTING.md).

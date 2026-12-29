@@ -3,24 +3,34 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from duco_server.infra.repos.blocks import BlockExportRow
 from duco_server.infra.repos.miner_sessions import MinerSnapshot
 from duco_server.infra.repos.pools import PoolExportRow
 from duco_server.infra.repos.transactions import TransactionExportRow
+from duco_server.infra.repos.users import BalanceExportRow
 from duco_server.workers.exporter import (
+    BALANCES_FILENAME,
+    BANNED_FILENAME,
     DEFAULT_EXPORT_INTERVAL_SECONDS,
+    FOUND_BLOCKS_FILENAME,
     MINERAPI_FILENAME,
     POOLS_FILENAME,
     TRANSACTIONS_FILENAME,
+    TRANSACTIONS_JSON_FILENAME,
     ExporterWorker,
     build_parser,
+    write_banned_txt,
+    write_json_atomic,
     write_minerapi_db,
     write_pools_db,
     write_transactions_db,
@@ -74,6 +84,13 @@ POOL = PoolExportRow(
     disabled=False,
     url="https://pool.example",
 )
+BLOCK = BlockExportRow(
+    hash="block-hash",
+    ts=NOW,
+    finder="alice",
+    amount=Decimal("10.5"),
+)
+BALANCE = BalanceExportRow(username="alice", balance=Decimal("12.5000000000"))
 
 
 def _rows(path: Path, query: str) -> list[tuple[Any, ...]]:
@@ -226,19 +243,50 @@ class FakePools:
         return self.rows
 
 
+@dataclass
+class FakeBlocks:
+    rows: tuple[BlockExportRow, ...] = ()
+    calls: int = 0
+
+    async def list_for_export(self) -> tuple[BlockExportRow, ...]:
+        self.calls += 1
+        return self.rows
+
+
+@dataclass
+class FakeUsers:
+    balance_rows: tuple[BalanceExportRow, ...] = ()
+    banned: tuple[str, ...] = ()
+    balance_calls: int = 0
+    banned_calls: int = 0
+
+    async def list_balances_for_export(self) -> tuple[BalanceExportRow, ...]:
+        self.balance_calls += 1
+        return self.balance_rows
+
+    async def list_banned_usernames(self) -> tuple[str, ...]:
+        self.banned_calls += 1
+        return self.banned
+
+
 def _worker(
     output_dir: Path,
     *,
     miners: FakeMiners | None = None,
     transactions: FakeTransactions | None = None,
     pools: FakePools | None = None,
+    blocks: FakeBlocks | None = None,
+    users: FakeUsers | None = None,
     interval_seconds: float = DEFAULT_EXPORT_INTERVAL_SECONDS,
 ) -> ExporterWorker:
     return ExporterWorker(
         miners=miners or FakeMiners(rows=(MINER,)),  # type: ignore[arg-type]
         transactions=transactions or FakeTransactions(rows=(TRANSACTION,)),  # type: ignore[arg-type]
         pools=pools or FakePools(rows=(POOL,)),  # type: ignore[arg-type]
+        blocks=blocks or FakeBlocks(rows=(BLOCK,)),  # type: ignore[arg-type]
+        users=users or FakeUsers(balance_rows=(BALANCE,), banned=("mallory",)),  # type: ignore[arg-type]
         output_dir=output_dir,
+        public_dir=output_dir.parent,
         interval_seconds=interval_seconds,
         clock=lambda: NOW,
     )
@@ -246,17 +294,28 @@ def _worker(
 
 async def test_exporter_run_once_writes_all_read_models(tmp_path: Path) -> None:
     miners = FakeMiners(rows=(MINER,))
+    blocks = FakeBlocks(rows=(BLOCK,))
+    users = FakeUsers(balance_rows=(BALANCE,), banned=("mallory",))
     worker = _worker(
         tmp_path / "config",
         miners=miners,
         transactions=FakeTransactions(rows=(TRANSACTION,)),
         pools=FakePools(rows=(POOL,)),
+        blocks=blocks,
+        users=users,
     )
 
     result = await worker.run_once()
 
     assert result is not None
-    assert (result.miners, result.transactions, result.pools) == (1, 1, 1)
+    assert (
+        result.miners,
+        result.transactions,
+        result.pools,
+        result.blocks,
+        result.balances,
+        result.banned,
+    ) == (1, 1, 1, 1, 1, 1)
     assert miners.active_calls == [NOW]
     config_dir = tmp_path / "config"
     assert _rows(config_dir / MINERAPI_FILENAME, "SELECT COUNT(*) FROM Miners") == [(1,)]
@@ -265,6 +324,43 @@ async def test_exporter_run_once_writes_all_read_models(tmp_path: Path) -> None:
         "SELECT COUNT(*) FROM Transactions",
     ) == [(1,)]
     assert _rows(config_dir / POOLS_FILENAME, "SELECT COUNT(*) FROM PoolList") == [(1,)]
+    found_blocks = json.loads((tmp_path / FOUND_BLOCKS_FILENAME).read_text(encoding="utf-8"))
+    assert found_blocks == {
+        "block-hash": {
+            "Date": "29/12/2026",
+            "Time": "12:00:00",
+            "Finder": "alice",
+            "Amount generated": 10.5,
+        }
+    }
+    balances = json.loads((tmp_path / BALANCES_FILENAME).read_text(encoding="utf-8"))
+    assert balances == {"alice": "12.5 DUCO"}
+    transactions = json.loads((tmp_path / TRANSACTIONS_JSON_FILENAME).read_text(encoding="utf-8"))
+    assert transactions == {
+        "abc123": {
+            "Date": "29/12/2026",
+            "Time": "12:00:00",
+            "Sender": "alice",
+            "Recipient": "bob",
+            "Amount": 12.5,
+        }
+    }
+    assert (tmp_path / BANNED_FILENAME).read_text(encoding="utf-8") == "mallory\n"
+
+
+def test_json_and_text_writers_replace_atomically_without_temp_leftovers(
+    tmp_path: Path,
+) -> None:
+    json_path = tmp_path / "feed.json"
+    write_json_atomic(json_path, {"ok": True})
+    write_json_atomic(json_path, {"ok": False})
+
+    assert json.loads(json_path.read_text(encoding="utf-8")) == {"ok": False}
+    assert [path.name for path in tmp_path.iterdir()] == ["feed.json"]
+
+    banned_path = tmp_path / "banned.txt"
+    write_banned_txt(banned_path, ["alice", "bob"])
+    assert banned_path.read_text(encoding="utf-8") == "alice\nbob\n"
 
 
 async def test_exporter_run_once_returns_none_on_failure(tmp_path: Path) -> None:
@@ -294,3 +390,4 @@ def test_exporter_parser_defaults() -> None:
     assert args.once is False
     assert args.interval == DEFAULT_EXPORT_INTERVAL_SECONDS
     assert args.output_dir == Path("config")
+    assert args.public_dir == Path(".")
