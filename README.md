@@ -99,6 +99,18 @@ user email in PostgreSQL and sends via SMTP (`SMTP_HOST`/`SMTP_PORT`/`SMTP_USER`
 `SMTP_PASSWORD` or `DUCO_EMAIL`/`DUCO_EMAIL_PASS`). Failures log a warning and return
 `False`.
 
+## Alt-account checker
+
+Run asynchronous alt-account/chain-account checks manually:
+
+```bash
+python -m duco_server.workers.alts check-ip 192.0.2.10 alice
+python -m duco_server.workers.alts check-chain addr-1 alice
+```
+
+`AltAccountChecker` records `(ip, username)` pairs in `alt_accounts`, flags clusters of
+3+ distinct usernames sharing an IP, and binds `chain_accounts` addresses to usernames.
+
 ## Contributing
 Contributions are welcome! If you'd like to help improve Duino-Coin, please check out our [Contribution Guide](CONTRIBUTING.md).
 
