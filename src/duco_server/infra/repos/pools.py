@@ -1,7 +1,7 @@
 """Pools repository: registration, login status, sync and removal."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from ipaddress import IPv4Address, IPv6Address, ip_address
 
@@ -31,6 +31,27 @@ class PoolSummary:
     connections: int
     lastsync: datetime | None
     disabled: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PoolExportRow:
+    """Legacy `pools_database.db :: PoolList` row materialized by the exporter."""
+
+    identifier: str
+    name: str
+    ip: str | None
+    port: int | None
+    status: str
+    hidden: bool
+    cpu: float | None
+    ram: float | None
+    connections: int
+    icon: str
+    lastsync: int | None
+    region: str
+    pool_type: str
+    disabled: bool
+    url: str | None
 
 
 class PoolsRepository:
@@ -120,6 +141,37 @@ class PoolsRepository:
             )
         return deleted is not None
 
+    async def list_for_export(self) -> tuple[PoolExportRow, ...]:
+        """Return all pools in legacy `PoolList` column format."""
+        async with self._database.acquire() as connection:
+            rows = await connection.fetch(
+                "SELECT identifier, name, COALESCE(host, ip::text) AS ip, port, "
+                "status, hidden, cpu, ram, connections, icon, lastsync, region, "
+                "type, disabled, url "
+                "FROM pools "
+                "ORDER BY identifier"
+            )
+        return tuple(
+            PoolExportRow(
+                identifier=str(row["identifier"]),
+                name=str(row["name"]),
+                ip=None if row["ip"] is None else str(row["ip"]),
+                port=None if row["port"] is None else int(row["port"]),
+                status=str(row["status"]),
+                hidden=bool(row["hidden"]),
+                cpu=None if row["cpu"] is None else float(row["cpu"]),
+                ram=None if row["ram"] is None else float(row["ram"]),
+                connections=int(row["connections"]),
+                icon=str(row["icon"]),
+                lastsync=_optional_unix_timestamp(row["lastsync"]),
+                region=str(row["region"]),
+                pool_type=str(row["type"]),
+                disabled=bool(row["disabled"]),
+                url=None if row["url"] is None else str(row["url"]),
+            )
+            for row in rows
+        )
+
     async def list_pools(self) -> tuple[PoolSummary, ...]:
         """Return all registered pools ordered by identifier."""
         async with self._database.acquire() as connection:
@@ -153,3 +205,10 @@ def _parse_ip_address(host: str) -> IPv4Address | IPv6Address | None:
         return ip_address(host)
     except ValueError:
         return None
+
+
+def _optional_unix_timestamp(value: datetime | None) -> int | None:
+    if value is None:
+        return None
+    aware = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    return int(aware.timestamp())

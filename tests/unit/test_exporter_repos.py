@@ -1,0 +1,165 @@
+"""Tests for repository queries used by the read-model exporter."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+from duco_server.infra.db import Database
+from duco_server.infra.repos.miner_sessions import MinerSessionRepository
+from duco_server.infra.repos.pools import PoolsRepository
+from duco_server.infra.repos.transactions import TransactionRepository
+
+
+class FakeConnection:
+    """Fake asyncpg connection returning configured rows."""
+
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+        self.fetch_calls: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
+        self.fetch_calls.append((query, args))
+        return self.rows
+
+
+class FakePool:
+    """Fake asyncpg pool exposing one connection."""
+
+    def __init__(self, connection: FakeConnection) -> None:
+        self.connection = connection
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[FakeConnection]:
+        yield self.connection
+
+
+def _database() -> tuple[Database, FakeConnection]:
+    connection = FakeConnection()
+    pool = FakePool(connection)
+    return Database(pool), connection  # type: ignore[arg-type]
+
+
+async def test_miner_sessions_list_active_filters_expired_and_maps_rows() -> None:
+    database, connection = _database()
+    connection.rows = [
+        {
+            "threadid": "thread-1",
+            "username": "alice",
+            "hashrate": 10.5,
+            "sharetime": None,
+            "accepted": 2,
+            "rejected": 1,
+            "diff": None,
+            "software": None,
+            "identifier": "rig",
+            "algorithm": None,
+            "pool": None,
+            "walletid": None,
+            "threads": 2,
+            "kolkaid": None,
+            "ping": 0,
+            "iot": None,
+            "sharerate": None,
+        }
+    ]
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+
+    rows = await MinerSessionRepository(database).list_active(now=now)
+
+    assert len(rows) == 1
+    assert rows[0].threadid == "thread-1"
+    assert rows[0].hashrate == 10.5
+    assert rows[0].sharetime is None
+    assert rows[0].threads == 2
+    query, args = connection.fetch_calls[0]
+    assert "FROM miner_sessions WHERE expires_at > $1" in query
+    assert args == (now,)
+
+
+async def test_miner_sessions_list_active_rejects_naive_clock() -> None:
+    database, connection = _database()
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await MinerSessionRepository(database).list_active(now=datetime(2026, 12, 29, 12, 0))
+
+    assert connection.fetch_calls == []
+
+
+async def test_transactions_list_for_export_maps_legacy_columns() -> None:
+    database, connection = _database()
+    ts = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    connection.rows = [
+        {
+            "id": 5,
+            "ts": ts,
+            "username": "alice",
+            "delta": Decimal("-12.5000000000"),
+            "recipient": "bob",
+            "memo": "rent",
+            "tx_hash": "abc",
+            "ip_addr": "127.0.0.1",
+        }
+    ]
+
+    rows = await TransactionRepository(database).list_for_export()
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.id == 5
+    assert row.timestamp == int(ts.timestamp())
+    assert row.username == "alice"
+    assert row.recipient == "bob"
+    assert row.amount == 12.5
+    assert row.tx_hash == "abc"
+    assert row.memo == "rent"
+    assert row.ip_addr == "127.0.0.1"
+    query, args = connection.fetch_calls[0]
+    assert "FROM transactions ORDER BY id" in query
+    assert args == ()
+
+
+async def test_pools_list_for_export_maps_legacy_columns() -> None:
+    database, connection = _database()
+    lastsync = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    connection.rows = [
+        {
+            "identifier": "pool-1",
+            "name": "Pool One",
+            "ip": "pool.example",
+            "port": 2811,
+            "status": "True",
+            "hidden": False,
+            "cpu": 1.5,
+            "ram": 2.5,
+            "connections": 4,
+            "icon": "fa-server",
+            "lastsync": lastsync,
+            "region": "EU",
+            "type": "Official",
+            "disabled": False,
+            "url": "https://pool.example",
+        }
+    ]
+
+    rows = await PoolsRepository(database).list_for_export()
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.identifier == "pool-1"
+    assert row.ip == "pool.example"
+    assert row.port == 2811
+    assert row.status == "True"
+    assert row.hidden is False
+    assert row.lastsync == int(lastsync.timestamp())
+    assert row.pool_type == "Official"
+    assert row.disabled is False
+    assert row.url == "https://pool.example"
+    query, args = connection.fetch_calls[0]
+    assert "COALESCE(host, ip::text) AS ip" in query
+    assert args == ()

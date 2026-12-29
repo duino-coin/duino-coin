@@ -1,1 +1,300 @@
-"""Materializes SQLite/JSON read-models for the REST API."""
+"""Materializes SQLite read-models for the REST API."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import sqlite3
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Final
+
+from duco_server.config import get_admin_settings
+from duco_server.infra.db import Database
+from duco_server.infra.repos.miner_sessions import MinerSessionRepository, MinerSnapshot
+from duco_server.infra.repos.pools import PoolExportRow, PoolsRepository
+from duco_server.infra.repos.transactions import (
+    TransactionExportRow,
+    TransactionRepository,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_EXPORT_INTERVAL_SECONDS: Final = 10.0
+SQLITE_TIMEOUT_SECONDS: Final = 30.0
+MINERAPI_FILENAME: Final = "minerapi.db"
+TRANSACTIONS_FILENAME: Final = "transactions.db"
+POOLS_FILENAME: Final = "pools_database.db"
+
+
+@dataclass(frozen=True, slots=True)
+class ExportResult:
+    """Row counts written by one exporter cycle."""
+
+    miners: int
+    transactions: int
+    pools: int
+
+
+@contextmanager
+def _write_transaction(path: Path) -> Iterator[sqlite3.Connection]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(
+        path,
+        timeout=SQLITE_TIMEOUT_SECONDS,
+        isolation_level=None,
+    )
+    try:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=NORMAL")
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            yield connection
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
+        else:
+            connection.execute("COMMIT")
+    finally:
+        connection.close()
+
+
+def write_minerapi_db(path: Path, rows: Sequence[MinerSnapshot]) -> int:
+    """Atomically replace the legacy `Miners` snapshot table."""
+    with _write_transaction(path) as connection:
+        connection.execute("DROP TABLE IF EXISTS Miners")
+        connection.execute(
+            "CREATE TABLE Miners ("
+            "threadid TEXT PRIMARY KEY, username TEXT, hashrate REAL, "
+            "sharetime REAL, accepted INTEGER, rejected INTEGER, diff INTEGER, "
+            "software TEXT, identifier TEXT, algorithm TEXT, pool TEXT, "
+            "walletid TEXT, threads INTEGER, kolkaid INTEGER, ping INTEGER, "
+            "iot TEXT, sharerate INTEGER)"
+        )
+        connection.executemany(
+            "INSERT INTO Miners (threadid, username, hashrate, sharetime, "
+            "accepted, rejected, diff, software, identifier, algorithm, pool, "
+            "walletid, threads, kolkaid, ping, iot, sharerate) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    row.threadid,
+                    row.username,
+                    row.hashrate,
+                    row.sharetime,
+                    row.accepted,
+                    row.rejected,
+                    row.diff,
+                    row.software,
+                    row.identifier,
+                    row.algorithm,
+                    row.pool,
+                    row.walletid,
+                    row.threads,
+                    row.kolkaid,
+                    row.ping,
+                    row.iot,
+                    row.sharerate,
+                )
+                for row in rows
+            ],
+        )
+    return len(rows)
+
+
+def write_transactions_db(path: Path, rows: Sequence[TransactionExportRow]) -> int:
+    """Atomically replace the legacy `Transactions` table."""
+    with _write_transaction(path) as connection:
+        connection.execute("DROP TABLE IF EXISTS Transactions")
+        connection.execute(
+            "CREATE TABLE Transactions ("
+            "id INTEGER PRIMARY KEY, timestamp INTEGER, username TEXT, "
+            "recipient TEXT, amount REAL, hash TEXT, memo TEXT, ip_addr TEXT)"
+        )
+        connection.executemany(
+            "INSERT INTO Transactions "
+            "(id, timestamp, username, recipient, amount, hash, memo, ip_addr) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    row.id,
+                    row.timestamp,
+                    row.username,
+                    row.recipient,
+                    row.amount,
+                    row.tx_hash,
+                    row.memo,
+                    row.ip_addr,
+                )
+                for row in rows
+            ],
+        )
+    return len(rows)
+
+
+def write_pools_db(path: Path, rows: Sequence[PoolExportRow]) -> int:
+    """Atomically replace the legacy `PoolList` table."""
+    with _write_transaction(path) as connection:
+        connection.execute("DROP TABLE IF EXISTS PoolList")
+        connection.execute(
+            "CREATE TABLE PoolList ("
+            "identifier TEXT PRIMARY KEY, name TEXT, ip TEXT, port INTEGER, "
+            "Status TEXT, hidden INTEGER, cpu REAL, ram REAL, connections INTEGER, "
+            "icon TEXT, lastsync INTEGER, region TEXT, type TEXT, "
+            "disabled INTEGER, url TEXT)"
+        )
+        connection.executemany(
+            "INSERT INTO PoolList (identifier, name, ip, port, Status, hidden, "
+            "cpu, ram, connections, icon, lastsync, region, type, disabled, url) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    row.identifier,
+                    row.name,
+                    row.ip,
+                    row.port,
+                    row.status,
+                    int(row.hidden),
+                    row.cpu,
+                    row.ram,
+                    row.connections,
+                    row.icon,
+                    row.lastsync,
+                    row.region,
+                    row.pool_type,
+                    int(row.disabled),
+                    row.url,
+                )
+                for row in rows
+            ],
+        )
+    return len(rows)
+
+
+@dataclass(frozen=True, slots=True)
+class ExporterWorker:
+    """Periodically materialize PostgreSQL state into legacy SQLite read-models."""
+
+    miners: MinerSessionRepository
+    transactions: TransactionRepository
+    pools: PoolsRepository
+    output_dir: Path = Path("config")
+    interval_seconds: float = DEFAULT_EXPORT_INTERVAL_SECONDS
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+
+    def __post_init__(self) -> None:
+        if self.interval_seconds <= 0:
+            raise ValueError("exporter interval must be positive")
+
+    async def run_once(self) -> ExportResult | None:
+        """Write all read-model snapshots, returning None on failure."""
+        try:
+            now = self.clock()
+            miner_rows = await self.miners.list_active(now=now)
+            transaction_rows = await self.transactions.list_for_export()
+            pool_rows = await self.pools.list_for_export()
+            directory = self.output_dir
+            await asyncio.to_thread(
+                write_minerapi_db,
+                directory / MINERAPI_FILENAME,
+                miner_rows,
+            )
+            await asyncio.to_thread(
+                write_transactions_db,
+                directory / TRANSACTIONS_FILENAME,
+                transaction_rows,
+            )
+            await asyncio.to_thread(
+                write_pools_db,
+                directory / POOLS_FILENAME,
+                pool_rows,
+            )
+        except Exception:
+            logger.exception("failed to export REST API read-models")
+            return None
+        result = ExportResult(
+            miners=len(miner_rows),
+            transactions=len(transaction_rows),
+            pools=len(pool_rows),
+        )
+        logger.info(
+            "exported %d miners, %d transactions and %d pools",
+            result.miners,
+            result.transactions,
+            result.pools,
+        )
+        return result
+
+    async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
+        """Export read-models until the stop event is set."""
+        stop = stop_event or asyncio.Event()
+        while not stop.is_set():
+            await self.run_once()
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=self.interval_seconds)
+            except TimeoutError:
+                continue
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the exporter argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="python -m duco_server.workers.exporter",
+        description="Materialize legacy SQLite read-models for the REST API.",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="run a single export cycle and exit",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=DEFAULT_EXPORT_INTERVAL_SECONDS,
+        help="seconds between export cycles in continuous mode",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("config"),
+        help="directory where minerapi.db, transactions.db and pools_database.db are written",
+    )
+    return parser
+
+
+async def run_exporter_worker(args: argparse.Namespace) -> int:
+    """Connect to PostgreSQL and run one export cycle or the continuous loop."""
+    settings = get_admin_settings()
+    database = await Database.connect(settings.database_url)
+    try:
+        worker = ExporterWorker(
+            miners=MinerSessionRepository(database),
+            transactions=TransactionRepository(database),
+            pools=PoolsRepository(database),
+            output_dir=args.output_dir,
+            interval_seconds=args.interval,
+        )
+        if args.once:
+            return 0 if await worker.run_once() is not None else 1
+        await worker.run_forever()
+        return 0
+    finally:
+        await database.close()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Parse arguments and run the read-model exporter."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.interval <= 0:
+        parser.error("--interval must be positive")
+    logging.basicConfig(level=logging.INFO)
+    return asyncio.run(run_exporter_worker(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

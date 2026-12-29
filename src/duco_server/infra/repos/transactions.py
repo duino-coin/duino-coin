@@ -1,7 +1,7 @@
 """Transactions repository."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
 from ipaddress import IPv4Address, IPv6Address
@@ -44,6 +44,20 @@ class TransactionRecord:
     recipient: str | None
     memo: str | None
     tx_hash: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class TransactionExportRow:
+    """Legacy `transactions.db :: Transactions` row materialized by the exporter."""
+
+    id: int
+    timestamp: int
+    username: str
+    recipient: str | None
+    amount: float
+    tx_hash: str | None
+    memo: str | None
+    ip_addr: str | None
 
 
 class TransactionRepository:
@@ -138,3 +152,31 @@ class TransactionRepository:
             )
             for row in rows
         )
+
+    async def list_for_export(self) -> tuple[TransactionExportRow, ...]:
+        """Return every transaction in legacy `Transactions` column format."""
+        async with self._database.acquire() as connection:
+            rows = await connection.fetch(
+                "SELECT id, ts, username, delta, recipient, memo, tx_hash, "
+                "ip_addr::text AS ip_addr "
+                "FROM transactions "
+                "ORDER BY id"
+            )
+        return tuple(
+            TransactionExportRow(
+                id=int(row["id"]),
+                timestamp=_unix_timestamp(row["ts"]),
+                username=str(row["username"]),
+                recipient=None if row["recipient"] is None else str(row["recipient"]),
+                amount=float(abs(Decimal(str(row["delta"])))),
+                tx_hash=None if row["tx_hash"] is None else str(row["tx_hash"]),
+                memo=None if row["memo"] is None else str(row["memo"]),
+                ip_addr=None if row["ip_addr"] is None else str(row["ip_addr"]),
+            )
+            for row in rows
+        )
+
+
+def _unix_timestamp(value: datetime) -> int:
+    value = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    return int(value.timestamp())

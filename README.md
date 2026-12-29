@@ -46,6 +46,33 @@ The TUI shows live account/balance/ban/session data and pool sync telemetry, and
 or remove pools from the live pool list. Banning or disconnecting a user revokes its
 indexed Redis sessions so the running gateway enforces the change immediately.
 
+## Miner registry worker
+
+Expire stale active-miner sessions in PostgreSQL and Redis once or continuously:
+
+```bash
+python -m duco_server.workers.miner_registry --once
+python -m duco_server.workers.miner_registry --interval 60
+```
+
+`MinerRegistryWorker.touch(heartbeat)` persists a validated `MinerHeartbeat` with a
+120-second TTL in `miner_sessions` and caches it at `miner:{threadid}` in Redis. The
+worker's sweep deletes expired database rows and their Redis cache entries.
+
+## Exporter worker
+
+Materialize legacy SQLite read-models for the REST API (`config/minerapi.db`,
+`config/transactions.db`, `config/pools_database.db`) once or continuously:
+
+```bash
+python -m duco_server.workers.exporter --once
+python -m duco_server.workers.exporter --interval 10 --output-dir config
+```
+
+Each snapshot table is replaced atomically inside a WAL-mode SQLite transaction:
+`Miners` contains unexpired miner sessions, `Transactions` contains absolute transfer
+amounts and UTC epoch timestamps, and `PoolList` preserves the legacy pool columns.
+
 ## Contributing
 Contributions are welcome! If you'd like to help improve Duino-Coin, please check out our [Contribution Guide](CONTRIBUTING.md).
 

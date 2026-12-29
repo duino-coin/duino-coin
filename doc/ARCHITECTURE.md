@@ -191,7 +191,7 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 |---|---|
 | `accounts.py` | Users, verification, password hashing, bans, trustscore. New passwords use Argon2id for both registration and password changes; legacy bcrypt hashes remain verifiable and are transparently rehashed to Argon2id on successful login. Usernames follow `^[A-Za-z0-9_-]{1,64}$`; emails are trimmed/lowercased; new passwords are limited to 1024 bytes |
 | `transactions.py` | Rewards, transfers, balances, history, idempotency. Transfer validation requires a positive finite amount representable as `NUMERIC(30,10)` (at most 20 integer digits and 10 fractional digits after trimming trailing fractional zeros), a valid recipient distinct from the sender and a single-line memo of at most 256 characters; `-` maps to `None` for legacy clients |
-| `mining.py` | Share validation and block generation (when `JOB` is enabled) |
+| `mining.py` | Validated `MinerHeartbeat` active-miner records (thread id, username, telemetry, IP), share validation and block generation (when `JOB` is enabled) |
 | `pools.py` | Pool field validation used by admin tooling (`validate_pool_identifier`, `build_pool_registration_request`: identifier/name/host/port/flag constraints matching the protocol and schema); future pool sync/payload signature rules |
 
 ### 3.3 Infrastructure (`infra/`)
@@ -227,6 +227,15 @@ Pure, testable logic with no network, Redis or SQL dependencies:
   `prices.py` provides `upsert_prices` for `price_history`: one transaction per fetch
   cycle, `INSERT ... ON CONFLICT (asset, day) DO UPDATE`, with finite non-negative
   `NUMERIC(30,10)` prices and explicit asset/day validation.
+  `miner_sessions.py` provides `upsert_session` (`INSERT ... ON CONFLICT (threadid) DO
+  UPDATE`, preserving `session_id` and refreshing `last_seen`/`expires_at`),
+  `delete_expired`, which deletes rows whose `expires_at <= now` and returns their
+  `threadid` values for Redis cleanup, and `list_active`, which selects unexpired
+  sessions as legacy `Miners` snapshot rows. Timestamp parameters are timezone-aware.
+  `transactions.list_for_export` selects every movement in legacy `Transactions` columns
+  (identity `id`, UTC epoch `timestamp`, positive `amount`, `hash`, `memo`, text
+  `ip_addr`), and `pools.list_for_export` selects pools in legacy `PoolList` columns
+  (`ip` falls back from `host` to the normalized `inet`, `lastsync` is UTC epoch seconds).
 - `mailer.py`: queued email delivery, templates loaded once, credentials from the
   environment.
 
@@ -237,8 +246,8 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 | Worker | Purpose |
 |---|---|
 | `prices.py` | `DucoPriceFetcher` fetches DUCO exchange rates + CoinGecko prices concurrently with `httpx` (timeout 15 s), optionally Magi statistics and TronScan SunSwap balances (`TRONSCAN_API_KEY` header), and an optional legacy `chain_prices.json`; `PriceWorker.run_once` upserts the UTC day into `price_history`, and `run_forever` repeats every 5 min. CLI: `python -m duco_server.workers.prices [--once] [--interval SECONDS] [--chain-prices PATH]` |
-| `miner_registry.py` | Maintain active miners in Redis/`miner_sessions` with TTL; expire zombies |
-| `exporter.py` | Materialize SQLite/JSON read-models for the REST API |
+| `miner_registry.py` | `MinerRegistryWorker.touch` validates a `MinerHeartbeat` through the domain and upserts `miner_sessions` with `last_seen`/`expires_at = now + TTL` (default 120 s), then caches the JSON snapshot at `miner:{threadid}` with the same TTL; Redis cache failures are logged without failing the heartbeat. `run_once` deletes expired `miner_sessions` rows and their Redis keys, `run_forever` sweeps every `--interval` seconds (default 60 s) and logs sweep errors without exiting. CLI: `python -m duco_server.workers.miner_registry [--once] [--interval SECONDS]` |
+| `exporter.py` | `ExporterWorker` materializes the SQLite read-models under `--output-dir` (default `config/`): `minerapi.db :: Miners` from unexpired `miner_sessions`, `transactions.db :: Transactions` from all movements (absolute `delta` as legacy positive `amount`), and `pools_database.db :: PoolList`. Each table lives in a WAL-mode SQLite file and is replaced inside one `BEGIN IMMEDIATE` transaction, so REST readers see either the previous or the new snapshot. `run_once` returns row counts or `None` on failure (logging the error); `run_forever` repeats every `--interval` seconds (default 10 s). CLI: `python -m duco_server.workers.exporter [--once] [--interval SECONDS] [--output-dir PATH]` |
 | `backups.py` | Run `pgbackrest`/`wal-g` PITR backups |
 | `promo.py` | Promotional emails through a rate-limited queue |
 | `alts.py` | Alt-account checks asynchronously/queued |
@@ -411,9 +420,18 @@ client ──CHGP,old,new (session)──▶ gateway
 ### 4.7 Active miners
 
 - Every share/session updates a TTL entry in Redis and/or `miner_sessions` in PostgreSQL
-  (`expires_at`).
-- `miner_registry.py` removes entries by expiry.
-- `exporter.py` dumps the current snapshot to `minerapi.db`.
+  (`expires_at`). `MinerRegistryWorker.touch(heartbeat)` persists the session through
+  `MinerSessionRepository.upsert_session` and writes the JSON snapshot to
+  `miner:{threadid}` with the configured TTL. Heartbeats refresh `last_seen` and extend
+  `expires_at`; thread ids, usernames, telemetry, text fields and IP addresses are
+  validated in the domain before any write.
+- `miner_registry.py` removes entries by expiry: `run_once` deletes `miner_sessions` rows
+  with `expires_at <= now` and removes the matching `miner:{threadid}` Redis keys (Redis
+  TTLs normally expire them first; the sweep also clears entries whose cache TTL was
+  lost). Redis cleanup failures are logged without restoring deleted database rows.
+- `exporter.py` dumps the current snapshot to `minerapi.db` (`Miners`), plus
+  `transactions.db` (`Transactions`) and `pools_database.db` (`PoolList`), each cycle.
+  JSON feeds (`api.json`, prices, notices and moderation lists) are separate slices.
 
 ### 4.8 Prices
 
@@ -643,6 +661,11 @@ remains unchanged, the master server provides two interfaces:
    | `foundBlocks.json`, `balances.json`, `transactions.json` | Public feeds |
    | `config/notices/*.json`, `banned.txt`, `jailed.json` | Notice and moderation lists |
 
+   Implemented so far: `config/minerapi.db`, `config/transactions.db` and
+   `config/pools_database.db`, written atomically in WAL mode by
+   `python -m duco_server.workers.exporter`. The JSON feeds and notice/moderation files
+   remain to be implemented.
+
 2. **Compatibility facade** (`compat/Server.py`): re-exports the symbols the REST service
    imports (`DB_TIMEOUT`, `CONFIG_MINERAPI`, `SERVER_VER`, `buy_finished_mail`,
    `CONFIG_PRICES_DB`, `CONFIG_TRANSACTIONS`, `API_JSON_URI`, `temporary_ban`,
@@ -772,7 +795,7 @@ All infrastructure runs with Docker Compose:
 │       │   ├── db.py
 │       │   ├── redis.py
 │       │   ├── mailer.py
-│       │   └── repos/          # users, transactions, blocks, pools, alts, prices
+│       │   └── repos/          # users, transactions, blocks, pools, alts, prices, miner_sessions
 │       ├── workers/
 │       │   ├── prices.py
 │       │   ├── miner_registry.py
