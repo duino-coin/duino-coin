@@ -111,6 +111,19 @@ python -m duco_server.workers.alts check-chain addr-1 alice
 `AltAccountChecker` records `(ip, username)` pairs in `alt_accounts`, flags clusters of
 3+ distinct usernames sharing an IP, and binds `chain_accounts` addresses to usernames.
 
+## Promotional email worker
+
+Drain the rate-limited Redis promotional email queue (`promo:queue`) with SMTP delivery:
+
+```bash
+python -m duco_server.workers.promo --once
+python -m duco_server.workers.promo --interval 30 --capacity 10 --refill 1 --max-attempts 3
+```
+
+Queue rendered `PromoEmail` items with `PromoQueue(redis).enqueue(...)` in Python; failed
+sends are requeued with an incremented `attempts` counter and dead-lettered to
+`promo:failed` after `--max-attempts` (or immediately when the payload is malformed).
+
 ## Contributing
 Contributions are welcome! If you'd like to help improve Duino-Coin, please check out our [Contribution Guide](CONTRIBUTING.md).
 

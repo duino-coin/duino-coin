@@ -157,6 +157,20 @@ async def test_token_bucket_per_user_and_cost() -> None:
     assert "rl:user:bob" in redis.buckets
 
 
+async def test_check_uses_custom_scope_and_policy() -> None:
+    redis = FakeRateLimitRedis()
+    limiter = RateLimiter(redis, clock=lambda: 1000.0)  # type: ignore[arg-type]
+    policy = RateLimitPolicy(capacity=1, refill_per_second=1.0)
+
+    first = await limiter.check("promo", "emails", policy=policy)
+    second = await limiter.check("promo", "emails", policy=policy)
+
+    assert first.allowed is True
+    assert second.allowed is False
+    assert second.retry_after_seconds == 1
+    assert "rl:promo:emails" in redis.buckets
+
+
 async def test_connection_limiter_acquire_release() -> None:
     redis = FakeRateLimitRedis()
     limiter = ConnectionLimiter(

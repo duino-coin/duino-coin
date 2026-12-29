@@ -10,6 +10,7 @@ RATE_LIMIT_PREFIX: Final = "rl:"
 BALANCE_PREFIX: Final = "balance:"
 MINER_PREFIX: Final = "miner:"
 JOB_PREFIX: Final = "job:"
+PROMO_PREFIX: Final = "promo:"
 
 DEFAULT_SOCKET_TIMEOUT_SECONDS: Final = 5.0
 DEFAULT_HEALTH_CHECK_INTERVAL_SECONDS: Final = 30
@@ -43,6 +44,16 @@ def miner_key(thread_id: str) -> str:
 def job_key(job_id: str) -> str:
     """Build the Redis key for a mining job."""
     return f"{JOB_PREFIX}{job_id}"
+
+
+def promo_queue_key() -> str:
+    """Build the Redis list key for queued promotional emails."""
+    return f"{PROMO_PREFIX}queue"
+
+
+def promo_failed_key() -> str:
+    """Build the Redis list key for dead-lettered promotional emails."""
+    return f"{PROMO_PREFIX}failed"
 
 
 def create_redis_client(url: str) -> AsyncRedis:

@@ -146,6 +146,21 @@ class RateLimiter:
             cost=cost,
         )
 
+    async def check(
+        self,
+        scope: str,
+        identifier: str,
+        *,
+        policy: RateLimitPolicy,
+        cost: int = 1,
+    ) -> RateLimitResult:
+        """Consume tokens from a named bucket with an explicit rate-limit policy."""
+        return await self._consume(
+            rate_limit_key(scope, identifier),
+            policy,
+            cost=cost,
+        )
+
     async def _consume(
         self,
         key: str,

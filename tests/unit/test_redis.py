@@ -9,6 +9,8 @@ from duco_server.infra.redis import (
     create_redis_client,
     job_key,
     miner_key,
+    promo_failed_key,
+    promo_queue_key,
     rate_limit_key,
     session_key,
     session_user_key,
@@ -23,6 +25,8 @@ def test_key_namespaces() -> None:
     assert balance_key("alice") == "balance:alice"
     assert miner_key("thread-1") == "miner:thread-1"
     assert job_key("job-1") == "job:job-1"
+    assert promo_queue_key() == "promo:queue"
+    assert promo_failed_key() == "promo:failed"
 
 
 async def test_create_redis_client_configures_timeouts() -> None:
