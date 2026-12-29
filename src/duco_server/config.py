@@ -1,6 +1,7 @@
 """Application configuration loaded from the environment with pydantic-settings."""
 
 from functools import lru_cache
+from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import SecretStr, field_validator
@@ -133,3 +134,42 @@ class AdminSettings(BaseSettings):
 def get_admin_settings() -> AdminSettings:
     """Return the process-wide cached admin settings instance."""
     return AdminSettings()  # type: ignore[call-arg]
+
+
+class BackupSettings(BaseSettings):
+    """Validated settings for the PITR backup worker."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    backup_tool: Literal["pgbackrest", "wal-g"] = "pgbackrest"
+    backup_stanza: str = "duco"
+    backup_pgdata: str | None = None
+    backup_binary: str | None = None
+
+    @field_validator("backup_stanza")
+    @classmethod
+    def _stanza_is_valid(cls, value: str) -> str:
+        if (
+            not value
+            or value.strip() != value
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)
+        ):
+            raise ValueError("BACKUP_STANZA must be a non-empty single line")
+        return value
+
+    @field_validator("backup_pgdata", "backup_binary")
+    @classmethod
+    def _optional_paths_are_non_empty(cls, value: str | None) -> str | None:
+        if value is not None and (not value.strip() or value.strip() != value):
+            raise ValueError("backup paths must not be empty or padded with whitespace")
+        return value
+
+
+@lru_cache
+def get_backup_settings() -> BackupSettings:
+    """Return the process-wide cached backup settings instance."""
+    return BackupSettings()

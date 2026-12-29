@@ -1,1 +1,266 @@
 """PITR backup orchestration with pgBackRest or WAL-G."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Final, Protocol
+
+from duco_server.config import get_backup_settings
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_BACKUP_INTERVAL_SECONDS: Final = 24 * 60 * 60.0
+DEFAULT_BACKUP_TIMEOUT_SECONDS: Final = 60 * 60.0
+
+
+class BackupTool(StrEnum):
+    """Supported PostgreSQL PITR backup tools."""
+
+    PGBACKREST = "pgbackrest"
+    WALG = "wal-g"
+
+
+class BackupKind(StrEnum):
+    """Backup type passed to pgBackRest; WAL-G derives deltas from configuration."""
+
+    FULL = "full"
+    INCREMENTAL = "incr"
+
+
+@dataclass(frozen=True, slots=True)
+class CommandResult:
+    """Captured output of one backup subprocess."""
+
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+class BackupRunner(Protocol):
+    """Executes a backup command without invoking a shell."""
+
+    async def run(self, command: Sequence[str]) -> CommandResult: ...
+
+
+@dataclass(frozen=True, slots=True)
+class SubprocessBackupRunner:
+    """Run backup binaries with asyncio subprocess exec and a timeout."""
+
+    timeout_seconds: float = DEFAULT_BACKUP_TIMEOUT_SECONDS
+
+    def __post_init__(self) -> None:
+        if self.timeout_seconds <= 0:
+            raise ValueError("backup timeout must be positive")
+
+    async def run(self, command: Sequence[str]) -> CommandResult:
+        """Execute the command argument vector, killing it after the timeout."""
+        process = await asyncio.create_subprocess_exec(
+            *command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            raw_stdout, raw_stderr = await asyncio.wait_for(
+                process.communicate(),
+                timeout=self.timeout_seconds,
+            )
+        except TimeoutError:
+            process.kill()
+            await process.wait()
+            raise
+        returncode = process.returncode if process.returncode is not None else 1
+        return CommandResult(
+            returncode=returncode,
+            stdout=(raw_stdout or b"").decode("utf-8", errors="replace"),
+            stderr=(raw_stderr or b"").decode("utf-8", errors="replace"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BackupOutcome:
+    """Result of one scheduled or manual backup run."""
+
+    kind: BackupKind
+    command: tuple[str, ...]
+    returncode: int
+    stdout: str
+    stderr: str
+
+    @property
+    def succeeded(self) -> bool:
+        """Return whether the backup command exited successfully."""
+        return self.returncode == 0
+
+
+@dataclass(frozen=True, slots=True)
+class BackupWorker:
+    """Plan weekly full/daily incremental PITR backups and run the tool."""
+
+    tool: BackupTool
+    runner: BackupRunner
+    stanza: str = "duco"
+    pgdata: str | None = None
+    binary: str | None = None
+    interval_seconds: float = DEFAULT_BACKUP_INTERVAL_SECONDS
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+
+    def __post_init__(self) -> None:
+        _validate_single_line(self.stanza, "stanza")
+        if self.binary is not None:
+            _validate_single_line(self.binary, "binary")
+        if self.pgdata is not None and not self.pgdata.strip():
+            raise ValueError("pgdata must not be empty")
+        if self.interval_seconds <= 0:
+            raise ValueError("backup interval must be positive")
+
+    def plan_kind(self, now: datetime | None = None) -> BackupKind:
+        """Choose a full backup on Sundays and an incremental backup otherwise."""
+        current = self.clock() if now is None else now
+        return BackupKind.FULL if current.weekday() == 6 else BackupKind.INCREMENTAL
+
+    def build_command(self, kind: BackupKind) -> tuple[str, ...]:
+        """Build the argv tuple for the configured backup tool."""
+        binary = self.binary or self.tool.value
+        if self.tool is BackupTool.PGBACKREST:
+            return (
+                binary,
+                f"--stanza={self.stanza}",
+                f"--type={kind.value}",
+                "backup",
+            )
+        if self.pgdata is None:
+            raise ValueError("pgdata is required for wal-g backups")
+        return (binary, "backup-push", self.pgdata)
+
+    async def run_once(self, *, kind: BackupKind | None = None) -> BackupOutcome | None:
+        """Run one backup, returning None when execution could not be started."""
+        selected = self.plan_kind() if kind is None else kind
+        try:
+            command = self.build_command(selected)
+            result = await self.runner.run(command)
+        except Exception:
+            logger.exception("backup execution failed")
+            return None
+        outcome = BackupOutcome(
+            kind=selected,
+            command=command,
+            returncode=result.returncode,
+            stdout=result.stdout,
+            stderr=result.stderr,
+        )
+        if outcome.succeeded:
+            logger.info("backup succeeded: %s", " ".join(command))
+        else:
+            logger.error(
+                "backup failed with exit code %d: %s: %s",
+                result.returncode,
+                " ".join(command),
+                result.stderr.strip(),
+            )
+        return outcome
+
+    async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
+        """Run backups periodically until the stop event is set."""
+        stop = stop_event or asyncio.Event()
+        while not stop.is_set():
+            await self.run_once()
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=self.interval_seconds)
+            except TimeoutError:
+                continue
+
+
+def _validate_single_line(value: str, name: str) -> None:
+    if (
+        not value
+        or value.strip() != value
+        or any(ord(char) < 32 or ord(char) == 127 for char in value)
+    ):
+        raise ValueError(f"{name} must be a non-empty single line")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the backup worker argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="python -m duco_server.workers.backups",
+        description="Run weekly full and daily incremental PostgreSQL PITR backups.",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="run one backup cycle and exit",
+    )
+    parser.add_argument(
+        "--kind",
+        choices=("auto", "full", "incr"),
+        default="auto",
+        help="backup type (auto: full on Sunday, incremental otherwise)",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=DEFAULT_BACKUP_INTERVAL_SECONDS,
+        help="seconds between backup cycles in continuous mode",
+    )
+    parser.add_argument(
+        "--tool",
+        choices=("pgbackrest", "wal-g"),
+        default=None,
+        help="backup tool (overrides BACKUP_TOOL)",
+    )
+    parser.add_argument(
+        "--stanza",
+        default=None,
+        help="pgBackRest stanza (overrides BACKUP_STANZA)",
+    )
+    parser.add_argument(
+        "--pgdata",
+        default=None,
+        help="PostgreSQL data directory for wal-g (overrides BACKUP_PGDATA)",
+    )
+    parser.add_argument(
+        "--binary",
+        default=None,
+        help="path to the backup binary (overrides BACKUP_BINARY)",
+    )
+    return parser
+
+
+async def run_backup_worker(args: argparse.Namespace) -> int:
+    """Run one backup or the periodic scheduler using environment defaults."""
+    settings = get_backup_settings()
+    tool = BackupTool(args.tool) if args.tool is not None else BackupTool(settings.backup_tool)
+    worker = BackupWorker(
+        tool=tool,
+        runner=SubprocessBackupRunner(),
+        stanza=args.stanza if args.stanza is not None else settings.backup_stanza,
+        pgdata=args.pgdata if args.pgdata is not None else settings.backup_pgdata,
+        binary=args.binary if args.binary is not None else settings.backup_binary,
+        interval_seconds=args.interval,
+    )
+    if args.once:
+        kind = None if args.kind == "auto" else BackupKind(args.kind)
+        outcome = await worker.run_once(kind=kind)
+        return 0 if outcome is not None and outcome.succeeded else 1
+    await worker.run_forever()
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Parse arguments and run the backup worker."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.interval <= 0:
+        parser.error("--interval must be positive")
+    logging.basicConfig(level=logging.INFO)
+    return asyncio.run(run_backup_worker(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

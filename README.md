@@ -73,6 +73,20 @@ python -m duco_server.workers.exporter --interval 10 --output-dir config --publi
 Each SQLite table is replaced atomically inside a WAL-mode transaction, and each JSON or
 text feed is written through a temporary file and `os.replace`.
 
+## Backup worker
+
+Run weekly full (Sunday) and daily incremental PostgreSQL PITR backups with pgBackRest or
+WAL-G:
+
+```bash
+BACKUP_TOOL=pgbackrest BACKUP_STANZA=duco python -m duco_server.workers.backups --once
+BACKUP_TOOL=wal-g BACKUP_PGDATA=/var/lib/postgresql/data python -m duco_server.workers.backups --once
+python -m duco_server.workers.backups --interval 86400
+```
+
+Commands are executed directly (no shell) with a one-hour timeout and captured output;
+`--kind full|incr|auto` overrides the weekday schedule for a single run.
+
 ## Contributing
 Contributions are welcome! If you'd like to help improve Duino-Coin, please check out our [Contribution Guide](CONTRIBUTING.md).
 

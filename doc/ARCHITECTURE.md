@@ -252,7 +252,7 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 | `prices.py` | `DucoPriceFetcher` fetches DUCO exchange rates + CoinGecko prices concurrently with `httpx` (timeout 15 s), optionally Magi statistics and TronScan SunSwap balances (`TRONSCAN_API_KEY` header), and an optional legacy `chain_prices.json`; `PriceWorker.run_once` upserts the UTC day into `price_history`, and `run_forever` repeats every 5 min. CLI: `python -m duco_server.workers.prices [--once] [--interval SECONDS] [--chain-prices PATH]` |
 | `miner_registry.py` | `MinerRegistryWorker.touch` validates a `MinerHeartbeat` through the domain and upserts `miner_sessions` with `last_seen`/`expires_at = now + TTL` (default 120 s), then caches the JSON snapshot at `miner:{threadid}` with the same TTL; Redis cache failures are logged without failing the heartbeat. `run_once` deletes expired `miner_sessions` rows and their Redis keys, `run_forever` sweeps every `--interval` seconds (default 60 s) and logs sweep errors without exiting. CLI: `python -m duco_server.workers.miner_registry [--once] [--interval SECONDS]` |
 | `exporter.py` | `ExporterWorker` materializes SQLite read-models under `--output-dir` (default `config/`): `minerapi.db :: Miners` from unexpired `miner_sessions`, `transactions.db :: Transactions` from all movements (absolute `delta` as legacy positive `amount`), and `pools_database.db :: PoolList`. Each table lives in a WAL-mode SQLite file and is replaced inside one `BEGIN IMMEDIATE` transaction, so REST readers see either the previous or the new snapshot. Under `--public-dir` (default `.`) it atomically writes legacy public feeds (`tmp` + `os.replace`): `foundBlocks.json` (hash-keyed `Date`/`Time`/`Finder`/`Amount generated`), `balances.json` (username → `"<rounded> DUCO"` for positive balances, richest first), `transactions.json` (hash-keyed `Date`/`Time`/`Sender`/`Recipient`/`Amount`), and `banned.txt` (one banned username per line). `run_once` returns row counts or `None` on failure (logging the error); `run_forever` repeats every `--interval` seconds (default 10 s). CLI: `python -m duco_server.workers.exporter [--once] [--interval SECONDS] [--output-dir PATH] [--public-dir PATH]` |
-| `backups.py` | Run `pgbackrest`/`wal-g` PITR backups |
+| `backups.py` | `BackupWorker` plans a weekly full backup on Sunday (`weekday() == 6`) and daily incremental backups otherwise, building argv tuples for `pgbackrest --stanza=... --type=full|incr backup` or `wal-g backup-push <PGDATA>` (WAL-G ignores `--kind` and derives deltas from its env configuration; `BACKUP_PGDATA` is required). Commands run through `asyncio.create_subprocess_exec` without a shell and capture stdout/stderr with a 1 h timeout (`SubprocessBackupRunner`). `run_once` returns a `BackupOutcome` (or `None` if execution could not start); `run_forever` repeats every `--interval` seconds (default 24 h). CLI: `python -m duco_server.workers.backups [--once] [--kind auto|full|incr] [--interval SECONDS] [--tool pgbackrest|wal-g] [--stanza STANZA] [--pgdata PATH] [--binary PATH]` |
 | `promo.py` | Promotional emails through a rate-limited queue |
 | `alts.py` | Alt-account checks asynchronously/queued |
 | `admin.py` | Admin CLI (`python -m duco_server.workers.admin`, stdlib `argparse`) separated from the server process and authenticated by OS/env access: `balance`, `ban --reason`, `unban` and `pools`. Ban/unban update `users.ban`/`ban_reason`/`version` and insert an `audit_log` row with actor/details in one PostgreSQL transaction |
@@ -275,6 +275,10 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 | `SMTP_*`, `DUCO_EMAIL`, `DUCO_EMAIL_PASS` | Outgoing mail |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | OAuth if needed |
 | `LOG_LEVEL` | Log level |
+| `BACKUP_TOOL` | `pgbackrest` (default) or `wal-g` |
+| `BACKUP_STANZA` | pgBackRest stanza name (default `duco`) |
+| `BACKUP_PGDATA` | PostgreSQL data directory, required for `wal-g` |
+| `BACKUP_BINARY` | Optional path overriding the tool executable |
 
 No secret has a default value; `.env` is local only, ignored by git and `600` permissions.
 `POOL_PASSWORD` and `ADMIN_PASSWORD` are optional, but if present they must be non-empty;
@@ -285,7 +289,8 @@ or empty. Invalid `PORTS` specs fail during settings validation.
 
 `AdminSettings`/`get_admin_settings` load only `DATABASE_URL` and `REDIS_URL` for the
 admin CLI and TUI, so local administration does not require gateway-only secrets such as
-`HMAC_SECRET`.
+`HMAC_SECRET`. `BackupSettings`/`get_backup_settings` load only the `BACKUP_*` variables
+for the backup worker, which needs neither PostgreSQL credentials nor Redis.
 
 `main.py` is the gateway process entrypoint (`python -m duco_server.main`):
 `GatewayApplication.create` connects PostgreSQL and Redis, builds the repository, session,
@@ -562,7 +567,7 @@ Miners` (ephemeral snapshot, recreated by `workers/exporter.py` from `miner_sess
   `pg_stat_statements`, `auto_explain`, slow query logging (`250ms`), `scram-sha-256`
   authentication, PgBouncer in transaction mode when multiple gateway replicas connect.
 - Backups: continuous PITR with `pgbackrest` or `wal-g` (weekly full, daily incremental,
-  WAL archiving); test restores are mandatory.
+  WAL archiving) orchestrated by `workers/backups.py`; test restores are mandatory.
 
 ### 5.3 Key DDL
 

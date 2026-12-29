@@ -1,0 +1,225 @@
+"""Tests for the PITR backup worker."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+
+import pytest
+
+from duco_server.config import BackupSettings
+from duco_server.workers.backups import (
+    BackupKind,
+    BackupOutcome,
+    BackupTool,
+    BackupWorker,
+    CommandResult,
+    SubprocessBackupRunner,
+    build_parser,
+)
+
+SUNDAY = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+TUESDAY = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+
+
+@dataclass
+class FakeRunner:
+    """Backup runner fake recording argv tuples and returning configured results."""
+
+    result: CommandResult = field(
+        default_factory=lambda: CommandResult(returncode=0, stdout="ok", stderr="")
+    )
+    error: Exception | None = None
+    commands: list[tuple[str, ...]] = field(default_factory=list)
+
+    async def run(self, command: Sequence[str]) -> CommandResult:
+        self.commands.append(tuple(command))
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+def _worker(
+    runner: FakeRunner,
+    *,
+    tool: BackupTool = BackupTool.PGBACKREST,
+    stanza: str = "duco",
+    pgdata: str | None = None,
+    binary: str | None = None,
+    interval_seconds: float = 86400.0,
+    now: datetime = TUESDAY,
+) -> BackupWorker:
+    return BackupWorker(
+        tool=tool,
+        runner=runner,
+        stanza=stanza,
+        pgdata=pgdata,
+        binary=binary,
+        interval_seconds=interval_seconds,
+        clock=lambda: now,
+    )
+
+
+def test_backup_plan_selects_weekly_full_and_daily_incremental() -> None:
+    worker = _worker(FakeRunner(), now=TUESDAY)
+
+    assert worker.plan_kind(SUNDAY) is BackupKind.FULL
+    assert worker.plan_kind(TUESDAY) is BackupKind.INCREMENTAL
+    assert worker.plan_kind() is BackupKind.INCREMENTAL
+
+
+def test_backup_builds_tool_specific_argument_vectors() -> None:
+    pgbackrest = _worker(FakeRunner(), stanza="main")
+    assert pgbackrest.build_command(BackupKind.FULL) == (
+        "pgbackrest",
+        "--stanza=main",
+        "--type=full",
+        "backup",
+    )
+    assert pgbackrest.build_command(BackupKind.INCREMENTAL) == (
+        "pgbackrest",
+        "--stanza=main",
+        "--type=incr",
+        "backup",
+    )
+
+    walg = _worker(
+        FakeRunner(),
+        tool=BackupTool.WALG,
+        pgdata="/var/lib/postgresql/data",
+        binary="/usr/local/bin/wal-g",
+    )
+    assert walg.build_command(BackupKind.INCREMENTAL) == (
+        "/usr/local/bin/wal-g",
+        "backup-push",
+        "/var/lib/postgresql/data",
+    )
+    assert walg.build_command(BackupKind.FULL) == (
+        "/usr/local/bin/wal-g",
+        "backup-push",
+        "/var/lib/postgresql/data",
+    )
+
+
+def test_walg_requires_pgdata_before_running() -> None:
+    worker = _worker(FakeRunner(), tool=BackupTool.WALG)
+
+    with pytest.raises(ValueError, match="pgdata"):
+        worker.build_command(BackupKind.FULL)
+
+
+async def test_backup_run_once_uses_planned_kind_and_returns_outcome() -> None:
+    runner = FakeRunner()
+    worker = _worker(runner, now=SUNDAY)
+
+    outcome = await worker.run_once()
+
+    assert isinstance(outcome, BackupOutcome)
+    assert outcome.kind is BackupKind.FULL
+    assert outcome.succeeded is True
+    assert runner.commands == [("pgbackrest", "--stanza=duco", "--type=full", "backup")]
+
+
+async def test_backup_run_once_allows_explicit_kind_and_reports_failure() -> None:
+    runner = FakeRunner(result=CommandResult(returncode=2, stdout="", stderr="repo unavailable"))
+    worker = _worker(runner, now=SUNDAY)
+
+    outcome = await worker.run_once(kind=BackupKind.INCREMENTAL)
+
+    assert outcome is not None
+    assert outcome.kind is BackupKind.INCREMENTAL
+    assert outcome.succeeded is False
+    assert outcome.returncode == 2
+    assert outcome.stderr == "repo unavailable"
+    assert runner.commands == [("pgbackrest", "--stanza=duco", "--type=incr", "backup")]
+
+
+async def test_backup_run_once_returns_none_when_runner_raises() -> None:
+    worker = _worker(FakeRunner(error=OSError("binary missing")))
+
+    assert await worker.run_once() is None
+
+
+def test_backup_worker_validates_configuration() -> None:
+    with pytest.raises(ValueError, match="stanza"):
+        _worker(FakeRunner(), stanza="")
+    with pytest.raises(ValueError, match="stanza"):
+        _worker(FakeRunner(), stanza="bad\nstanza")
+    with pytest.raises(ValueError, match="binary"):
+        _worker(FakeRunner(), binary=" ")
+    with pytest.raises(ValueError, match="pgdata"):
+        _worker(FakeRunner(), pgdata=" ")
+    with pytest.raises(ValueError, match="interval"):
+        _worker(FakeRunner(), interval_seconds=0)
+    with pytest.raises(ValueError, match="timeout"):
+        SubprocessBackupRunner(timeout_seconds=0)
+
+
+async def test_backup_worker_stops_immediately_when_event_is_set() -> None:
+    runner = FakeRunner()
+    worker = _worker(runner, interval_seconds=0.01)
+    stop = asyncio.Event()
+    stop.set()
+
+    await worker.run_forever(stop)
+
+    assert runner.commands == []
+
+
+async def test_subprocess_runner_captures_output_and_exit_code() -> None:
+    runner = SubprocessBackupRunner(timeout_seconds=5)
+
+    success = await runner.run(
+        [sys.executable, "-c", "import sys; print('ok'); sys.stderr.write('warn')"]
+    )
+    failure = await runner.run([sys.executable, "-c", "raise SystemExit(3)"])
+
+    assert success.returncode == 0
+    assert success.stdout.strip() == "ok"
+    assert success.stderr == "warn"
+    assert failure.returncode == 3
+
+
+def test_backup_settings_defaults_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    defaults = BackupSettings(_env_file=None)
+    assert defaults.backup_tool == "pgbackrest"
+    assert defaults.backup_stanza == "duco"
+    assert defaults.backup_pgdata is None
+    assert defaults.backup_binary is None
+
+    monkeypatch.setenv("BACKUP_TOOL", "wal-g")
+    monkeypatch.setenv("BACKUP_STANZA", "prod")
+    monkeypatch.setenv("BACKUP_PGDATA", "/var/lib/postgresql/data")
+    monkeypatch.setenv("BACKUP_BINARY", "/usr/local/bin/wal-g")
+    configured = BackupSettings(_env_file=None)
+    assert configured.backup_tool == "wal-g"
+    assert configured.backup_stanza == "prod"
+    assert configured.backup_pgdata == "/var/lib/postgresql/data"
+    assert configured.backup_binary == "/usr/local/bin/wal-g"
+
+
+def test_backup_settings_reject_invalid_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BACKUP_STANZA", " bad ")
+    with pytest.raises(ValueError, match="BACKUP_STANZA"):
+        BackupSettings(_env_file=None)
+
+    monkeypatch.setenv("BACKUP_STANZA", "duco")
+    monkeypatch.setenv("BACKUP_PGDATA", " ")
+    with pytest.raises(ValueError, match="backup paths"):
+        BackupSettings(_env_file=None)
+
+
+def test_backup_parser_defaults_and_kind_choices() -> None:
+    parser = build_parser()
+    args = parser.parse_args([])
+    assert args.once is False
+    assert args.kind == "auto"
+    assert args.interval == 86400.0
+    assert args.tool is None
+
+    selected = parser.parse_args(["--tool", "wal-g", "--kind", "full"])
+    assert selected.tool == "wal-g"
+    assert selected.kind == "full"
