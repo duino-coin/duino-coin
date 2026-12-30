@@ -48,6 +48,8 @@ FOUND_BLOCKS_FILENAME: Final = "foundBlocks.json"
 BALANCES_FILENAME: Final = "balances.json"
 TRANSACTIONS_JSON_FILENAME: Final = "transactions.json"
 BANNED_FILENAME: Final = "banned.txt"
+JAILED_FILENAME: Final = "jailed.json"
+NOTICES_DIRNAME: Final = "notices"
 API_JSON_FILENAME: Final = "api.json"
 PRICES_JSON_FILENAME: Final = "prices.json"
 LEGACY_PRICE_KEYS: Final = (
@@ -85,6 +87,8 @@ class ExportResult:
     blocks: int = 0
     balances: int = 0
     banned: int = 0
+    jailed: int = 0
+    notices: int = 0
 
 
 @contextmanager
@@ -340,6 +344,7 @@ def build_api_json(
     stats: UserApiStats,
     chain_state: ChainState,
     banned: Sequence[str],
+    jailed: Sequence[str] = (),
 ) -> dict[str, object]:
     """Build the aggregated legacy `api.json` server-status payload."""
     price_payload = build_prices_json(prices)
@@ -403,7 +408,7 @@ def build_api_json(
         "Current difficulty": 0,
         "Mined blocks": chain_state.blocks,
         "Last block hash": chain_state.last_block_hash,
-        "Kolka": {"Jailed": 0, "Banned": len(banned)},
+        "Kolka": {"Jailed": len(jailed), "Banned": len(banned)},
         "Miner distribution": distribution,
         "Top 10 richest miners": leaders,
     }
@@ -438,6 +443,43 @@ def write_banned_txt(path: Path, usernames: Sequence[str]) -> None:
     _atomic_write_text(path, "".join(f"{username}\n" for username in usernames))
 
 
+def read_jailed_usernames(path: Path) -> tuple[str, ...]:
+    """Read unique non-empty jailed usernames from the legacy text file."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return ()
+    usernames: list[str] = []
+    seen: set[str] = set()
+    for line in lines:
+        value = line.strip()
+        if not value or value.startswith("#") or value in seen:
+            continue
+        usernames.append(value)
+        seen.add(value)
+    return tuple(usernames)
+
+
+def sync_notices(source_dir: Path, target_dir: Path) -> int:
+    """Validate JSON notices in source_dir and atomically publish them to target_dir."""
+    if not source_dir.exists():
+        logger.warning("notices source directory %s does not exist", source_dir)
+        return 0
+    written = 0
+    for source in sorted(source_dir.glob("*.json")):
+        if not source.is_file():
+            continue
+        try:
+            text = source.read_text(encoding="utf-8")
+            json.loads(text)
+        except (OSError, ValueError) as exc:
+            logger.warning("skipping invalid notice %s: %s", source, exc)
+            continue
+        _atomic_write_text(target_dir / source.name, text)
+        written += 1
+    return written
+
+
 @dataclass(frozen=True, slots=True)
 class ExporterWorker:
     """Periodically materialize PostgreSQL state into legacy REST read-models."""
@@ -450,6 +492,8 @@ class ExporterWorker:
     prices: PriceRepository
     output_dir: Path = Path("config")
     public_dir: Path = Path(".")
+    jailed_file: Path = Path("config/jailed.txt")
+    notices_source_dir: Path | None = None
     server_version: str = "2.0.0"
     interval_seconds: float = DEFAULT_EXPORT_INTERVAL_SECONDS
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
@@ -471,8 +515,16 @@ class ExporterWorker:
             user_stats = await self.users.get_api_stats()
             chain_state = await self.blocks.get_chain_state()
             price_rows = await self.prices.latest_prices()
+            jailed_rows = await asyncio.to_thread(read_jailed_usernames, self.jailed_file)
             directory = self.output_dir
             public = self.public_dir
+            notices_written = 0
+            if self.notices_source_dir is not None:
+                notices_written = await asyncio.to_thread(
+                    sync_notices,
+                    self.notices_source_dir,
+                    directory / NOTICES_DIRNAME,
+                )
             await asyncio.to_thread(
                 write_minerapi_db,
                 directory / MINERAPI_FILENAME,
@@ -510,6 +562,11 @@ class ExporterWorker:
             )
             await asyncio.to_thread(
                 write_json_atomic,
+                public / JAILED_FILENAME,
+                list(jailed_rows),
+            )
+            await asyncio.to_thread(
+                write_json_atomic,
                 directory / PRICES_JSON_FILENAME,
                 build_prices_json(price_rows),
             )
@@ -524,6 +581,7 @@ class ExporterWorker:
                     stats=user_stats,
                     chain_state=chain_state,
                     banned=banned_rows,
+                    jailed=jailed_rows,
                 ),
             )
         except Exception:
@@ -536,16 +594,20 @@ class ExporterWorker:
             blocks=len(block_rows),
             balances=len(balance_rows),
             banned=len(banned_rows),
+            jailed=len(jailed_rows),
+            notices=notices_written,
         )
         logger.info(
             "exported %d miners, %d transactions, %d pools, %d blocks, "
-            "%d balances and %d banned usernames",
+            "%d balances, %d banned and %d jailed usernames, %d notices",
             result.miners,
             result.transactions,
             result.pools,
             result.blocks,
             result.balances,
             result.banned,
+            result.jailed,
+            result.notices,
         )
         return result
 
@@ -591,9 +653,21 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("."),
         help=(
-            "directory where api.json, foundBlocks.json, balances.json, "
+            "directory where api.json, jailed.json, foundBlocks.json, balances.json, "
             "transactions.json and banned.txt are written"
         ),
+    )
+    parser.add_argument(
+        "--jailed-file",
+        type=Path,
+        default=Path("config/jailed.txt"),
+        help="legacy newline-separated jailed usernames file",
+    )
+    parser.add_argument(
+        "--notices-dir",
+        type=Path,
+        default=None,
+        help="optional source directory of JSON notices published to <output-dir>/notices",
     )
     return parser
 
@@ -612,6 +686,8 @@ async def run_exporter_worker(args: argparse.Namespace) -> int:
             prices=PriceRepository(database),
             output_dir=args.output_dir,
             public_dir=args.public_dir,
+            jailed_file=args.jailed_file,
+            notices_source_dir=args.notices_dir,
             server_version=settings.server_ver,
             interval_seconds=args.interval,
         )

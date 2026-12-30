@@ -63,12 +63,13 @@ worker's sweep deletes expired database rows and their Redis cache entries.
 
 Materialize legacy SQLite read-models (`config/minerapi.db`, `config/transactions.db`,
 `config/pools_database.db`), price snapshot (`config/prices.json`) and public feeds
-(`api.json`, `foundBlocks.json`, `balances.json`, `transactions.json`, `banned.txt`) once
-or continuously:
+(`api.json`, `foundBlocks.json`, `balances.json`, `transactions.json`, `banned.txt`,
+`jailed.json`) once or continuously:
 
 ```bash
 python -m duco_server.workers.exporter --once
 python -m duco_server.workers.exporter --interval 10 --output-dir config --public-dir .
+python -m duco_server.workers.exporter --once --jailed-file config/jailed.txt --notices-dir notices
 ```
 
 Each SQLite table is replaced atomically inside a WAL-mode transaction, and each JSON or

@@ -24,6 +24,7 @@ from duco_server.workers.exporter import (
     BANNED_FILENAME,
     DEFAULT_EXPORT_INTERVAL_SECONDS,
     FOUND_BLOCKS_FILENAME,
+    JAILED_FILENAME,
     MINERAPI_FILENAME,
     POOLS_FILENAME,
     PRICES_JSON_FILENAME,
@@ -33,6 +34,8 @@ from duco_server.workers.exporter import (
     build_api_json,
     build_parser,
     build_prices_json,
+    read_jailed_usernames,
+    sync_notices,
     write_banned_txt,
     write_json_atomic,
     write_minerapi_db,
@@ -314,6 +317,8 @@ def _worker(
     blocks: FakeBlocks | None = None,
     users: FakeUsers | None = None,
     prices: FakePrices | None = None,
+    jailed_file: Path | None = None,
+    notices_source_dir: Path | None = None,
     interval_seconds: float = DEFAULT_EXPORT_INTERVAL_SECONDS,
 ) -> ExporterWorker:
     return ExporterWorker(
@@ -325,6 +330,8 @@ def _worker(
         prices=prices or FakePrices(),  # type: ignore[arg-type]
         output_dir=output_dir,
         public_dir=output_dir.parent,
+        jailed_file=jailed_file or output_dir.parent / "missing-jailed.txt",
+        notices_source_dir=notices_source_dir,
         interval_seconds=interval_seconds,
         clock=lambda: NOW,
     )
@@ -334,6 +341,12 @@ async def test_exporter_run_once_writes_all_read_models(tmp_path: Path) -> None:
     miners = FakeMiners(rows=(MINER,))
     blocks = FakeBlocks(rows=(BLOCK,))
     users = FakeUsers(balance_rows=(BALANCE,), banned=("mallory",))
+    jailed_file = tmp_path / "jailed.txt"
+    jailed_file.write_text("# comment\nchair\n\nchair\nbob\n", encoding="utf-8")
+    notices_source = tmp_path / "notices-src"
+    notices_source.mkdir()
+    (notices_source / "one.json").write_text('{"message": "hi"}', encoding="utf-8")
+    (notices_source / "bad.json").write_text("{not-json", encoding="utf-8")
     worker = _worker(
         tmp_path / "config",
         miners=miners,
@@ -341,6 +354,8 @@ async def test_exporter_run_once_writes_all_read_models(tmp_path: Path) -> None:
         pools=FakePools(rows=(POOL,)),
         blocks=blocks,
         users=users,
+        jailed_file=jailed_file,
+        notices_source_dir=notices_source,
     )
 
     result = await worker.run_once()
@@ -353,7 +368,9 @@ async def test_exporter_run_once_writes_all_read_models(tmp_path: Path) -> None:
         result.blocks,
         result.balances,
         result.banned,
-    ) == (1, 1, 1, 1, 1, 1)
+        result.jailed,
+        result.notices,
+    ) == (1, 1, 1, 1, 1, 1, 2, 1)
     assert miners.active_calls == [NOW]
     config_dir = tmp_path / "config"
     assert _rows(config_dir / MINERAPI_FILENAME, "SELECT COUNT(*) FROM Miners") == [(1,)]
@@ -384,6 +401,14 @@ async def test_exporter_run_once_writes_all_read_models(tmp_path: Path) -> None:
         }
     }
     assert (tmp_path / BANNED_FILENAME).read_text(encoding="utf-8") == "mallory\n"
+    assert json.loads((tmp_path / JAILED_FILENAME).read_text(encoding="utf-8")) == [
+        "chair",
+        "bob",
+    ]
+    assert json.loads((config_dir / "notices" / "one.json").read_text(encoding="utf-8")) == {
+        "message": "hi"
+    }
+    assert not (config_dir / "notices" / "bad.json").exists()
     prices = json.loads((config_dir / PRICES_JSON_FILENAME).read_text(encoding="utf-8"))
     assert prices["xmg"] == 0.00025
     assert prices["nodes"] == 0.0
@@ -394,7 +419,7 @@ async def test_exporter_run_once_writes_all_read_models(tmp_path: Path) -> None:
     assert api["Mined blocks"] == 5
     assert api["Last block hash"] == "latest-hash"
     assert api["Registered users"] == 2
-    assert api["Kolka"] == {"Jailed": 0, "Banned": 1}
+    assert api["Kolka"] == {"Jailed": 2, "Banned": 1}
     assert api["Miner distribution"]["Other"] == 1
     assert api["Miner distribution"]["All"] == 1
     assert api["Top 10 richest miners"] == ["12.5 DUCO - alice"]
@@ -472,3 +497,23 @@ def test_exporter_parser_defaults() -> None:
     assert args.interval == DEFAULT_EXPORT_INTERVAL_SECONDS
     assert args.output_dir == Path("config")
     assert args.public_dir == Path(".")
+    assert args.jailed_file == Path("config/jailed.txt")
+    assert args.notices_dir is None
+
+
+def test_jailed_reader_and_notice_sync_helpers(tmp_path: Path) -> None:
+    assert read_jailed_usernames(tmp_path / "missing.txt") == ()
+
+    jail_file = tmp_path / "jailed.txt"
+    jail_file.write_text("alice\n# ignored\n\nbob\nalice\n", encoding="utf-8")
+    assert read_jailed_usernames(jail_file) == ("alice", "bob")
+
+    source = tmp_path / "notices-src"
+    target = tmp_path / "notices-out"
+    assert sync_notices(source, target) == 0
+    source.mkdir()
+    (source / "ok.json").write_text('{"ok": true}', encoding="utf-8")
+    (source / "bad.json").write_text("not json", encoding="utf-8")
+    (source / "ignore.txt").write_text("{}", encoding="utf-8")
+    assert sync_notices(source, target) == 1
+    assert (target / "ok.json").read_text(encoding="utf-8") == '{"ok": true}'
