@@ -140,6 +140,21 @@ host, credits reward entries idempotently with key `pool_id:batch_id:entry_id` i
 `transactions`, and touches validated workers through the miner registry. Reward JSON:
 `{"batch_id": "...", "entries": [{"id": "...", "username": "...", "amount": "1.5"}]}`.
 
+## arq worker
+
+Run all background workers through arq (`arq>=0.25`) with a single process:
+
+```bash
+arq duco_server.workers.tasks.WorkerSettings
+# or
+python -m duco_server.workers.tasks
+```
+
+Cron jobs: prices every 5 min, miner registry every minute, exporter every 10 s, promo
+drain every 30 s, backups daily at 03:00 UTC. Queued jobs: `run_alt_ip_check_task`,
+`run_alt_chain_check_task`. The module-level CLI workers (`python -m duco_server.workers.*
+--once`) remain available for one-off runs.
+
 ## Health endpoints
 
 Set `HEALTH_PORT` (and optionally `HEALTH_HOST`, default `127.0.0.1`) to expose tiny

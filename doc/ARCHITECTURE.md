@@ -268,8 +268,18 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 
 `arq` processes independent from the gateway:
 
+`tasks.py` defines the arq entrypoint (`arq duco_server.workers.tasks.WorkerSettings`
+or `python -m duco_server.workers.tasks`). `startup` opens shared PostgreSQL, Redis and
+`httpx` clients in `ctx` (closing partial resources on failure); `shutdown` closes them.
+`WorkerSettings` registers task functions and unique cron jobs: prices every 5 minutes,
+miner registry every minute, exporter every 10 seconds, promo drain every 30 seconds, and
+backups daily at 03:00 UTC (2 h timeout). `run_alt_ip_check_task` and
+`run_alt_chain_check_task` are exposed as on-demand jobs for queued alt checks; Redis
+connection settings come from `REDIS_URL`.
+
 | Worker | Purpose |
 |---|---|
+| `tasks.py` | arq `WorkerSettings`, shared startup/shutdown context and cron/job entrypoints for prices, miner registry, exporter, promo, backups and alt checks |
 | `prices.py` | `DucoPriceFetcher` fetches DUCO exchange rates + CoinGecko prices concurrently with `httpx` (timeout 15 s), optionally Magi statistics and TronScan SunSwap balances (`TRONSCAN_API_KEY` header), and an optional legacy `chain_prices.json`; `PriceWorker.run_once` upserts the UTC day into `price_history`, and `run_forever` repeats every 5 min. CLI: `python -m duco_server.workers.prices [--once] [--interval SECONDS] [--chain-prices PATH]` |
 | `miner_registry.py` | `MinerRegistryWorker.touch` validates a `MinerHeartbeat` through the domain and upserts `miner_sessions` with `last_seen`/`expires_at = now + TTL` (default 120 s), then caches the JSON snapshot at `miner:{threadid}` with the same TTL; Redis cache failures are logged without failing the heartbeat. `run_once` deletes expired `miner_sessions` rows and their Redis keys, `run_forever` sweeps every `--interval` seconds (default 60 s) and logs sweep errors without exiting. CLI: `python -m duco_server.workers.miner_registry [--once] [--interval SECONDS]` |
 | `exporter.py` | `ExporterWorker` materializes SQLite read-models under `--output-dir` (default `config/`): `minerapi.db :: Miners` from unexpired `miner_sessions`, `transactions.db :: Transactions` from all movements (absolute `delta` as legacy positive `amount`), and `pools_database.db :: PoolList`. Each table lives in a WAL-mode SQLite file and is replaced inside one `BEGIN IMMEDIATE` transaction, so REST readers see either the previous or the new snapshot. Under `--output-dir` it also writes `prices.json` (latest asset prices rounded to 6 decimals, legacy default keys filled with `0.0`, `max` derived when absent). Under `--public-dir` (default `.`) it atomically writes legacy public feeds (`tmp` + `os.replace`): `api.json` (server version from `SERVER_VER`, active miners/threads, hashrates, energy estimate, miner distribution, prices, registered/total DUCO, chain state, Kolka banned count and top-10 richest), `foundBlocks.json` (hash-keyed `Date`/`Time`/`Finder`/`Amount generated`), `balances.json` (username → `"<rounded> DUCO"` for positive balances, richest first), `transactions.json` (hash-keyed `Date`/`Time`/`Sender`/`Recipient`/`Amount`), `banned.txt` (one banned username per line) and `jailed.json` (JSON array read from `--jailed-file`, default `config/jailed.txt`, with comments/blank/duplicates removed). With `--notices-dir`, valid `*.json` notices are copied atomically to `<output-dir>/notices/` and invalid JSON is skipped with a warning. `api.json` `Kolka.Jailed` counts jailed usernames. `run_once` returns row counts or `None` on failure (logging the error); `run_forever` repeats every `--interval` seconds (default 10 s). CLI: `python -m duco_server.workers.exporter [--once] [--interval SECONDS] [--output-dir PATH] [--public-dir PATH] [--jailed-file PATH] [--notices-dir PATH]` |
@@ -864,6 +874,7 @@ All infrastructure runs with Docker Compose:
 │       │   ├── mailer.py
 │       │   └── repos/          # users, transactions, blocks, pools, alts, prices, miner_sessions
 │       ├── workers/
+│       │   ├── tasks.py
 │       │   ├── prices.py
 │       │   ├── miner_registry.py
 │       │   ├── exporter.py
