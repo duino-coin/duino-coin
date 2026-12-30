@@ -54,6 +54,7 @@ def _settings(
     *,
     ports: str = "2806-2807",
     server_ver: str = "2.0.0",
+    health_port: int | None = None,
 ) -> Settings:
     monkeypatch.setenv("DATABASE_URL", "postgresql://duco:duco@localhost:5432/duco")
     monkeypatch.setenv("REDIS_URL", "redis://localhost:6379/0")
@@ -62,6 +63,7 @@ def _settings(
         _env_file=None,
         ports=ports,
         server_ver=server_ver,
+        health_port=health_port,
     )
 
 
@@ -115,6 +117,33 @@ async def test_create_start_and_stop_gateway_application(
     assert application.http_client.is_closed is True
     assert database.closed is True
     assert redis.closed is True
+
+
+async def test_health_server_starts_and_closes_with_application(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_infra: tuple[FakeDatabase, FakeRedis, list[FakeListener]],
+) -> None:
+    started: list[int] = []
+    closed: list[bool] = []
+
+    async def fake_start(self: Any) -> None:
+        started.append(self.port)
+
+    async def fake_close(self: Any) -> None:
+        del self
+        closed.append(True)
+
+    monkeypatch.setattr(main_module.HealthServer, "start", fake_start)
+    monkeypatch.setattr(main_module.HealthServer, "close", fake_close)
+    settings = _settings(monkeypatch, health_port=9000)
+    application = await GatewayApplication.create(settings)
+
+    assert application.health_server is not None
+    await application.start()
+    assert started == [9000]
+    await application.stop()
+    assert closed == [True]
+    assert application.http_client.is_closed is True
 
 
 async def test_create_closes_database_if_redis_creation_fails(

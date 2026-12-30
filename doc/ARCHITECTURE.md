@@ -296,6 +296,8 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 | `SMTP_*`, `DUCO_EMAIL`, `DUCO_EMAIL_PASS` | Outgoing mail |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | OAuth if needed |
 | `LOG_LEVEL` | Log level |
+| `HEALTH_HOST` | Health HTTP bind address (default `127.0.0.1`) |
+| `HEALTH_PORT` | Optional health HTTP port; probes are disabled when unset |
 | `BACKUP_TOOL` | `pgbackrest` (default) or `wal-g` |
 | `BACKUP_STANZA` | pgBackRest stanza name (default `duco`) |
 | `BACKUP_PGDATA` | PostgreSQL data directory, required for `wal-g` |
@@ -770,7 +772,11 @@ copy of `app.py` against generated files and checks its main endpoints.
     of last `PoolSync`, queue sizes, DB/Redis connections.
   - Alerts: gateway down, slow DB, Redis down, failed backup, exporter lag, queue above
     threshold, anomalous total balance.
-  - `/healthz` (liveness) and `/readyz` (DB/Redis ready) endpoints.
+  - `/healthz` (liveness: always `200 ok`) and `/readyz` (readiness: checks
+    `SELECT 1` in PostgreSQL and Redis `PING`, returning `200 ok` or `503 not ready`)
+    served by `gateway/health.py` on `HEALTH_HOST:HEALTH_PORT` when `HEALTH_PORT` is
+    configured; other paths return `404`, non-GET/HEAD return `405`, and the server
+    starts/stops with the gateway lifecycle.
   - Optional OpenTelemetry traces on login, reward and transfer.
 
 ---
@@ -845,6 +851,7 @@ All infrastructure runs with Docker Compose:
 │       │   ├── protocol.py     # strict line parser
 │       │   ├── ratelimit.py    # Redis token bucket
 │       │   ├── sessions.py     # Redis sessions
+│       │   ├── health.py       # /healthz and /readyz HTTP probes
 │       │   └── handlers/       # auth, accounts, balance, transfers, history, pool_sync, misc
 │       ├── domain/
 │       │   ├── accounts.py

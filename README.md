@@ -140,6 +140,14 @@ host, credits reward entries idempotently with key `pool_id:batch_id:entry_id` i
 `transactions`, and touches validated workers through the miner registry. Reward JSON:
 `{"batch_id": "...", "entries": [{"id": "...", "username": "...", "amount": "1.5"}]}`.
 
+## Health endpoints
+
+Set `HEALTH_PORT` (and optionally `HEALTH_HOST`, default `127.0.0.1`) to expose tiny
+HTTP probes alongside the gateway:
+
+- `GET /healthz` → `200 ok` (liveness).
+- `GET /readyz` → `200 ok` when PostgreSQL `SELECT 1` and Redis `PING` succeed, else `503 not ready`.
+
 ## Contributing
 Contributions are welcome! If you'd like to help improve Duino-Coin, please check out our [Contribution Guide](CONTRIBUTING.md).
 

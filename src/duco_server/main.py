@@ -20,6 +20,7 @@ from duco_server.gateway.handlers.history import HistoryHandler
 from duco_server.gateway.handlers.misc import MiscHandler
 from duco_server.gateway.handlers.pool_sync import PoolHandler
 from duco_server.gateway.handlers.transfers import SendHandler
+from duco_server.gateway.health import HealthServer, create_ready_check
 from duco_server.gateway.ratelimit import ConnectionLimiter, RateLimiter
 from duco_server.gateway.server import GatewayServer
 from duco_server.gateway.sessions import SessionStore
@@ -46,6 +47,7 @@ class GatewayApplication:
     redis: AsyncRedis
     http_client: httpx.AsyncClient
     servers: tuple[GatewayServer, ...]
+    health_server: HealthServer | None = None
 
     @classmethod
     async def create(cls, settings: Settings) -> GatewayApplication:
@@ -58,7 +60,14 @@ class GatewayApplication:
             raise
 
         http_client = httpx.AsyncClient(timeout=httpx.Timeout(DEFAULT_SETTLEMENT_TIMEOUT_SECONDS))
+        health_server: HealthServer | None = None
         try:
+            if settings.health_port is not None:
+                health_server = HealthServer(
+                    host=settings.health_host,
+                    port=settings.health_port,
+                    ready_check=create_ready_check(database, redis),
+                )
             users = UserRepository(database)
             transactions = TransactionRepository(database)
             pool_repository = PoolsRepository(database)
@@ -132,22 +141,29 @@ class GatewayApplication:
             redis=redis,
             http_client=http_client,
             servers=servers,
+            health_server=health_server,
         )
 
     async def start(self) -> None:
         """Start every listener, rolling back already-started listeners on failure."""
         started: list[GatewayServer] = []
         try:
+            if self.health_server is not None:
+                await self.health_server.start()
             for server in self.servers:
                 await server.start()
                 started.append(server)
         except Exception:
+            if self.health_server is not None:
+                await self.health_server.close()
             await _close_servers(started)
             raise
 
     async def stop(self) -> None:
-        """Close listeners, HTTP client, database pool and Redis client."""
+        """Close listeners, health server, HTTP client, database pool and Redis client."""
         await _close_servers(self.servers)
+        if self.health_server is not None:
+            await self.health_server.close()
         await self.http_client.aclose()
         await self.database.close()
         await self.redis.aclose()

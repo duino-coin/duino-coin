@@ -69,6 +69,8 @@ class Settings(BaseSettings):
     admin_password: SecretStr | None = None
     server_ver: str = "2.0.0"
     ports: str = "2806-2815"
+    health_host: str = "127.0.0.1"
+    health_port: int | None = None
     log_level: str = "INFO"
     smtp_host: str | None = None
     smtp_port: int = 587
@@ -102,6 +104,24 @@ class Settings(BaseSettings):
     @classmethod
     def _ports_are_valid(cls, value: str) -> str:
         parse_ports(value)
+        return value
+
+    @field_validator("health_host")
+    @classmethod
+    def _health_host_is_valid(cls, value: str) -> str:
+        if (
+            not value
+            or value.strip() != value
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)
+        ):
+            raise ValueError("HEALTH_HOST must be a non-empty single line")
+        return value
+
+    @field_validator("health_port")
+    @classmethod
+    def _health_port_is_valid(cls, value: int | None) -> int | None:
+        if value is not None and not 1 <= value <= 65535:
+            raise ValueError("HEALTH_PORT must be between 1 and 65535")
         return value
 
 

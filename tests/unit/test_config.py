@@ -35,6 +35,8 @@ def test_settings_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.admin_password is None
     assert settings.server_ver == "2.0.0"
     assert settings.ports == "2806-2815"
+    assert settings.health_host == "127.0.0.1"
+    assert settings.health_port is None
     assert settings.log_level == "INFO"
     assert settings.smtp_host is None
     assert settings.google_client_id is None
