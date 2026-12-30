@@ -124,6 +124,13 @@ Queue rendered `PromoEmail` items with `PromoQueue(redis).enqueue(...)` in Pytho
 sends are requeued with an incremented `attempts` counter and dead-lettered to
 `promo:failed` after `--max-attempts` (or immediately when the payload is malformed).
 
+## Mining domain
+
+`duco_server.domain.mining` provides pure DUCO-S1 helpers used when `JOB` mining is
+enabled: `create_mining_job` (nonce + expected SHA-1 hash), `validate_share`/
+`is_valid_share` (decimal, binary or integer nonce results), and `generate_block`
+(with legacy `BLOCK_REWARD`/finder format).
+
 ## Contributing
 Contributions are welcome! If you'd like to help improve Duino-Coin, please check out our [Contribution Guide](CONTRIBUTING.md).
 
