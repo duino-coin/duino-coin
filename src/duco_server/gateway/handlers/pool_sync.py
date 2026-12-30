@@ -1,8 +1,11 @@
 """Pool handlers: PoolLogin, PoolLoginAdd, PoolLoginRemove and PoolSync."""
 
+from __future__ import annotations
+
 import hmac
+import logging
 from dataclasses import dataclass
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from pydantic import SecretStr
 
@@ -13,6 +16,11 @@ from duco_server.gateway.protocol import (
     PoolSyncCommand,
 )
 from duco_server.infra.repos.pools import PoolRegistrationOutcome, PoolsRepository
+
+if TYPE_CHECKING:
+    from duco_server.infra.pool_settlement import PoolSettlementService
+
+logger = logging.getLogger(__name__)
 
 MIN_POOL_VERSION: Final = 0.3
 POOL_LOGIN_OK_RESPONSE: Final = "LoginOK"
@@ -42,9 +50,11 @@ class PoolHandler:
         *,
         pools: PoolsRepository,
         pool_password: SecretStr | None = None,
+        settlement: PoolSettlementService | None = None,
     ) -> None:
         self._pools = pools
         self._pool_password = pool_password
+        self._settlement = settlement
 
     async def handle_login(self, command: PoolLoginCommand) -> PoolLoginResult:
         """Mark a registered pool online when its protocol version is supported."""
@@ -81,6 +91,11 @@ class PoolHandler:
         )
         if not updated:
             return POOL_IDENTIFIER_NOT_FOUND_RESPONSE
+        if payload.post and self._settlement is not None:
+            try:
+                await self._settlement.settle(pool_identifier)
+            except Exception:
+                logger.exception("pool settlement failed for %s", pool_identifier)
         return POOL_SYNC_OK_RESPONSE
 
     async def handle_add(self, command: PoolLoginAddCommand) -> str:

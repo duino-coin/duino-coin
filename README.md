@@ -131,6 +131,14 @@ enabled: `create_mining_job` (nonce + expected SHA-1 hash), `validate_share`/
 `is_valid_share` (decimal, binary or integer nonce results), and `generate_block`
 (with legacy `BLOCK_REWARD`/finder format).
 
+## Pool settlement
+
+`PoolSync` with `post: true` runs `PoolSettlementService.settle(pool_id)`: it fetches
+`rewards_<pool name>.json` (and optionally `workers_<pool name>.json`) from the pool
+host, credits reward entries idempotently with key `pool_id:batch_id:entry_id` in
+`transactions`, and touches validated workers through the miner registry. Reward JSON:
+`{"batch_id": "...", "entries": [{"id": "...", "username": "...", "amount": "1.5"}]}`.
+
 ## Contributing
 Contributions are welcome! If you'd like to help improve Duino-Coin, please check out our [Contribution Guide](CONTRIBUTING.md).
 

@@ -7,6 +7,7 @@ from enum import StrEnum
 from ipaddress import IPv4Address, IPv6Address
 from secrets import token_hex
 
+from duco_server.domain.pools import PoolRewardBatch, reward_idempotency_key
 from duco_server.infra.db import Database
 
 TX_HASH_BYTES = 20
@@ -44,6 +45,14 @@ class TransactionRecord:
     recipient: str | None
     memo: str | None
     tx_hash: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class RewardCreditResult:
+    """Outcome of crediting one pool reward batch."""
+
+    credited: int
+    skipped: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +161,47 @@ class TransactionRepository:
             )
             for row in rows
         )
+
+    async def credit_pool_rewards(
+        self,
+        *,
+        pool_id: str,
+        batch: PoolRewardBatch,
+    ) -> RewardCreditResult:
+        """Atomically credit pool rewards once per `pool_id:batch_id:entry_id` key."""
+        credited = 0
+        skipped = 0
+        memo = f"pool reward {pool_id} batch {batch.batch_id}"
+        async with self._database.transaction() as connection:
+            for entry in batch.entries:
+                key = reward_idempotency_key(pool_id, batch.batch_id, entry.entry_id)
+                inserted = await connection.fetchval(
+                    "INSERT INTO transactions "
+                    "(username, delta, kind, memo, idempotency_key) "
+                    "SELECT $1, $2, 'reward', $3, $4 "
+                    "WHERE EXISTS (SELECT 1 FROM users WHERE username = $1) "
+                    "ON CONFLICT (idempotency_key) DO NOTHING "
+                    "RETURNING id",
+                    entry.username,
+                    entry.amount,
+                    memo,
+                    key,
+                )
+                if inserted is None:
+                    skipped += 1
+                    continue
+                updated = await connection.fetchval(
+                    "UPDATE users "
+                    "SET balance = balance + $2, version = version + 1 "
+                    "WHERE username = $1 "
+                    "RETURNING username",
+                    entry.username,
+                    entry.amount,
+                )
+                if updated is None:
+                    raise RuntimeError("reward recipient disappeared during settlement")
+                credited += 1
+        return RewardCreditResult(credited=credited, skipped=skipped)
 
     async def list_for_export(self) -> tuple[TransactionExportRow, ...]:
         """Return every transaction in legacy `Transactions` column format."""

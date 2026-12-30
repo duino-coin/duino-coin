@@ -1,4 +1,6 @@
-"""Tests for pool registration validation."""
+"""Tests for pool registration, reward batches and validation."""
+
+from decimal import Decimal
 
 import pytest
 
@@ -7,8 +9,12 @@ from duco_server.domain.pools import (
     InvalidPoolIdentifierError,
     InvalidPoolNameError,
     InvalidPoolPortError,
+    InvalidRewardBatchError,
     PoolRegistrationRequest,
+    PoolRewardBatch,
+    PoolRewardEntry,
     build_pool_registration_request,
+    reward_idempotency_key,
     validate_pool_identifier,
 )
 
@@ -71,3 +77,28 @@ def test_build_pool_registration_request_rejects_invalid_fields(
 
     with pytest.raises(error_type):
         build_pool_registration_request(**values)  # type: ignore[arg-type]
+
+
+def test_reward_batch_and_idempotency_key_validation() -> None:
+    entry = PoolRewardEntry(entry_id="e1", username="alice", amount=Decimal("1.5"))
+    batch = PoolRewardBatch(batch_id="batch-1", entries=(entry,))
+
+    assert batch.entries == (entry,)
+    assert reward_idempotency_key("pool-1", "batch-1", "e1") == "pool-1:batch-1:e1"
+
+    with pytest.raises(InvalidRewardBatchError, match="entry id"):
+        PoolRewardEntry(entry_id="bad id", username="alice", amount=Decimal("1"))
+    with pytest.raises(InvalidRewardBatchError, match="username"):
+        PoolRewardEntry(entry_id="e1", username="bad name", amount=Decimal("1"))
+    with pytest.raises(InvalidRewardBatchError, match="amount"):
+        PoolRewardEntry(entry_id="e1", username="alice", amount=Decimal("0"))
+    with pytest.raises(InvalidRewardBatchError, match="amount"):
+        PoolRewardEntry(entry_id="e1", username="alice", amount=Decimal("NaN"))
+    with pytest.raises(InvalidRewardBatchError, match="batch id"):
+        PoolRewardBatch(batch_id="bad batch", entries=())
+    with pytest.raises(InvalidRewardBatchError, match="duplicate"):
+        PoolRewardBatch(batch_id="batch-1", entries=(entry, entry))
+    with pytest.raises(InvalidRewardBatchError, match="entry id"):
+        reward_idempotency_key("pool-1", "batch-1", "bad id")
+    with pytest.raises(InvalidPoolIdentifierError, match="identifier"):
+        reward_idempotency_key("bad id", "batch-1", "e1")

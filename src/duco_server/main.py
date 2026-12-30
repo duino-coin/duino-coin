@@ -8,6 +8,7 @@ import signal
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+import httpx
 from redis.asyncio import Redis as AsyncRedis
 
 from duco_server.config import Settings, get_settings, parse_ports
@@ -23,10 +24,16 @@ from duco_server.gateway.ratelimit import ConnectionLimiter, RateLimiter
 from duco_server.gateway.server import GatewayServer
 from duco_server.gateway.sessions import SessionStore
 from duco_server.infra.db import Database
+from duco_server.infra.pool_settlement import (
+    DEFAULT_SETTLEMENT_TIMEOUT_SECONDS,
+    PoolSettlementService,
+)
 from duco_server.infra.redis import create_redis_client
+from duco_server.infra.repos.miner_sessions import MinerSessionRepository
 from duco_server.infra.repos.pools import PoolsRepository
 from duco_server.infra.repos.transactions import TransactionRepository
 from duco_server.infra.repos.users import UserRepository
+from duco_server.workers.miner_registry import MinerRegistryWorker
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +44,7 @@ class GatewayApplication:
 
     database: Database
     redis: AsyncRedis
+    http_client: httpx.AsyncClient
     servers: tuple[GatewayServer, ...]
 
     @classmethod
@@ -49,10 +57,22 @@ class GatewayApplication:
             await database.close()
             raise
 
+        http_client = httpx.AsyncClient(timeout=httpx.Timeout(DEFAULT_SETTLEMENT_TIMEOUT_SECONDS))
         try:
             users = UserRepository(database)
             transactions = TransactionRepository(database)
             pool_repository = PoolsRepository(database)
+            miner_sessions = MinerSessionRepository(database)
+            miner_registry = MinerRegistryWorker(
+                repository=miner_sessions,
+                redis=redis,
+            )
+            settlement = PoolSettlementService(
+                pools=pool_repository,
+                transactions=transactions,
+                registry=miner_registry,
+                client=http_client,
+            )
             sessions = SessionStore(redis)
             rate_limiter = RateLimiter(redis)
             connection_limiter = ConnectionLimiter(redis)
@@ -85,6 +105,7 @@ class GatewayApplication:
             pools = PoolHandler(
                 pools=pool_repository,
                 pool_password=settings.pool_password,
+                settlement=settlement,
             )
             misc = MiscHandler(server_ver=settings.server_ver)
             servers = tuple(
@@ -102,10 +123,16 @@ class GatewayApplication:
                 for port in parse_ports(settings.ports)
             )
         except Exception:
+            await http_client.aclose()
             await redis.aclose()
             await database.close()
             raise
-        return cls(database=database, redis=redis, servers=servers)
+        return cls(
+            database=database,
+            redis=redis,
+            http_client=http_client,
+            servers=servers,
+        )
 
     async def start(self) -> None:
         """Start every listener, rolling back already-started listeners on failure."""
@@ -119,8 +146,9 @@ class GatewayApplication:
             raise
 
     async def stop(self) -> None:
-        """Close listeners, database pool and Redis client."""
+        """Close listeners, HTTP client, database pool and Redis client."""
         await _close_servers(self.servers)
+        await self.http_client.aclose()
         await self.database.close()
         await self.redis.aclose()
 

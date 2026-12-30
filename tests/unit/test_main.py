@@ -112,6 +112,7 @@ async def test_create_start_and_stop_gateway_application(
 
     await application.stop()
     assert all(listener.closed for listener in listeners)
+    assert application.http_client.is_closed is True
     assert database.closed is True
     assert redis.closed is True
 

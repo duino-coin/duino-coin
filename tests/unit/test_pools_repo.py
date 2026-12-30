@@ -240,6 +240,27 @@ async def test_remove_pool_deletes_and_reports_existence() -> None:
     assert await repository.remove_pool("missing") is False
 
 
+async def test_get_settlement_target_maps_host_name() -> None:
+    repository, connection, _ = _repository()
+    connection.rows = [{"identifier": "pool-1", "name": "Pool One", "host": "pool.example"}]
+
+    target = await repository.get_settlement_target("pool-1")
+
+    assert target is not None
+    assert target.identifier == "pool-1"
+    assert target.name == "Pool One"
+    assert target.host == "pool.example"
+    query, args = connection.fetch_calls[0]
+    assert "COALESCE(host, ip::text) AS host" in query
+    assert "FROM pools WHERE identifier = $1" in query
+    assert args == ("pool-1",)
+
+    connection.rows = []
+    assert await repository.get_settlement_target("missing") is None
+    connection.rows = [{"identifier": "pool-2", "name": "No Host", "host": None}]
+    assert await repository.get_settlement_target("pool-2") is None
+
+
 async def test_list_pools_maps_explicit_columns() -> None:
     repository, connection, pool = _repository()
     synced_at = datetime(2026, 12, 28, 12, 0, 0, tzinfo=UTC)

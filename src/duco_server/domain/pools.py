@@ -1,17 +1,22 @@
-"""Pools domain: registration validation, sync and payload rules."""
+"""Pools domain: registration validation, sync, rewards and payload rules."""
 
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Final
+
+from duco_server.domain.accounts import InvalidUsernameError, validate_username
 
 POOL_IDENTIFIER_PATTERN: Final = r"^[A-Za-z0-9_.-]{1,64}$"
 POOL_HOST_PATTERN: Final = r"^\S{1,255}$"
+POOL_BATCH_COMPONENT_PATTERN: Final = r"^[A-Za-z0-9_.-]{1,128}$"
 MAX_POOL_NAME_LENGTH: Final = 128
 MIN_POOL_PORT: Final = 1
 MAX_POOL_PORT: Final = 65535
 
 _IDENTIFIER_RE: Final = re.compile(POOL_IDENTIFIER_PATTERN)
 _HOST_RE: Final = re.compile(POOL_HOST_PATTERN)
+_BATCH_COMPONENT_RE: Final = re.compile(POOL_BATCH_COMPONENT_PATTERN)
 
 
 class InvalidPoolIdentifierError(ValueError):
@@ -30,6 +35,10 @@ class InvalidPoolPortError(ValueError):
     """Pool port is outside the valid TCP range."""
 
 
+class InvalidRewardBatchError(ValueError):
+    """Pool reward batch or entry is malformed."""
+
+
 @dataclass(frozen=True, slots=True)
 class PoolRegistrationRequest:
     """Validated pool registration fields used by admin tooling."""
@@ -46,6 +55,51 @@ def validate_pool_identifier(identifier: str) -> str:
     if not _IDENTIFIER_RE.fullmatch(identifier):
         raise InvalidPoolIdentifierError("invalid pool identifier")
     return identifier
+
+
+@dataclass(frozen=True, slots=True)
+class PoolRewardEntry:
+    """One idempotent reward credit from a pool settlement batch."""
+
+    entry_id: str
+    username: str
+    amount: Decimal
+
+    def __post_init__(self) -> None:
+        _validate_batch_component(self.entry_id, "entry id")
+        try:
+            validate_username(self.username)
+        except InvalidUsernameError as exc:
+            raise InvalidRewardBatchError("invalid reward username") from exc
+        if not self.amount.is_finite() or self.amount <= 0:
+            raise InvalidRewardBatchError("reward amount must be finite and positive")
+
+
+@dataclass(frozen=True, slots=True)
+class PoolRewardBatch:
+    """A pool settlement batch with unique entry ids."""
+
+    batch_id: str
+    entries: tuple[PoolRewardEntry, ...]
+
+    def __post_init__(self) -> None:
+        _validate_batch_component(self.batch_id, "batch id")
+        entry_ids = [entry.entry_id for entry in self.entries]
+        if len(set(entry_ids)) != len(entry_ids):
+            raise InvalidRewardBatchError("duplicate reward entry id")
+
+
+def reward_idempotency_key(pool_id: str, batch_id: str, entry_id: str) -> str:
+    """Build the stable `pool_id:batch_id:entry_id` idempotency key."""
+    validated_pool = validate_pool_identifier(pool_id)
+    _validate_batch_component(batch_id, "batch id")
+    _validate_batch_component(entry_id, "entry id")
+    return f"{validated_pool}:{batch_id}:{entry_id}"
+
+
+def _validate_batch_component(value: str, name: str) -> None:
+    if not _BATCH_COMPONENT_RE.fullmatch(value):
+        raise InvalidRewardBatchError(f"invalid reward {name}")
 
 
 def build_pool_registration_request(

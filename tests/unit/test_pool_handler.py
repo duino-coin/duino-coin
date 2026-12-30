@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 from pydantic import SecretStr
 
+from duco_server.gateway.handlers import pool_sync as pool_sync_module
 from duco_server.gateway.handlers.pool_sync import (
     MIN_POOL_VERSION,
     POOL_AUTH_FAILED_RESPONSE,
@@ -97,16 +98,32 @@ class FakePools:
         return self.remove_result
 
 
+@dataclass
+class FakeSettlement:
+    """Pool settlement fake recording settle calls."""
+
+    error: Exception | None = None
+    settle_calls: list[str] = field(default_factory=list)
+
+    async def settle(self, pool_id: str) -> object:
+        self.settle_calls.append(pool_id)
+        if self.error is not None:
+            raise self.error
+        return None
+
+
 def _handler(
     *,
     pools: FakePools | None = None,
     pool_password: str | None = POOL_SECRET,
+    settlement: FakeSettlement | None = None,
 ) -> tuple[PoolHandler, FakePools]:
     repository = pools or FakePools()
     secret = SecretStr(pool_password) if pool_password is not None else None
     handler = PoolHandler(
         pools=repository,  # type: ignore[arg-type]
         pool_password=secret,
+        settlement=settlement,  # type: ignore[arg-type]
     )
     return handler, repository
 
@@ -176,14 +193,14 @@ async def test_pool_login_reports_unknown_identifier() -> None:
     assert result == PoolLoginResult(response=POOL_IDENTIFIER_NOT_FOUND_RESPONSE)
 
 
-def _sync_command(*, block_increase: int = 3) -> PoolSyncCommand:
+def _sync_command(*, block_increase: int = 3, post: bool = False) -> PoolSyncCommand:
     return PoolSyncCommand(
         payload=PoolSyncPayload(
             blocks=PoolSyncBlocks(blockIncrease=block_increase),
             cpu=12.5,
             ram=40.0,
             connections=7,
-            post=False,
+            post=post,
         )
     )
 
@@ -224,6 +241,48 @@ async def test_pool_sync_reports_removed_pool() -> None:
     response = await handler.handle_sync(_sync_command(), pool_identifier="pool-1")
 
     assert response == POOL_IDENTIFIER_NOT_FOUND_RESPONSE
+
+
+async def test_pool_sync_settles_rewards_only_when_post_is_true() -> None:
+    settlement = FakeSettlement()
+    handler, _ = _handler(settlement=settlement)
+
+    response = await handler.handle_sync(
+        _sync_command(post=True),
+        pool_identifier="pool-1",
+    )
+    assert response == POOL_SYNC_OK_RESPONSE
+    assert settlement.settle_calls == ["pool-1"]
+
+    response = await handler.handle_sync(
+        _sync_command(post=False),
+        pool_identifier="pool-1",
+    )
+    assert response == POOL_SYNC_OK_RESPONSE
+    assert settlement.settle_calls == ["pool-1"]
+
+
+async def test_pool_sync_logs_settlement_failure_but_returns_sync_ok(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    errors: list[str] = []
+
+    class FakeLogger:
+        def exception(self, message: str, *args: object) -> None:
+            errors.append(message % args)
+
+    monkeypatch.setattr(pool_sync_module, "logger", FakeLogger())
+    settlement = FakeSettlement(error=RuntimeError("endpoint down"))
+    handler, _ = _handler(settlement=settlement)
+
+    response = await handler.handle_sync(
+        _sync_command(post=True),
+        pool_identifier="pool-1",
+    )
+
+    assert response == POOL_SYNC_OK_RESPONSE
+    assert settlement.settle_calls == ["pool-1"]
+    assert errors == ["pool settlement failed for pool-1"]
 
 
 async def test_pool_login_add_is_disabled_without_configured_secret() -> None:

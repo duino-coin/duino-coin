@@ -34,6 +34,15 @@ class PoolSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class PoolSettlementTarget:
+    """Host/name pair used to fetch reward and worker JSON endpoints."""
+
+    identifier: str
+    name: str
+    host: str
+
+
+@dataclass(frozen=True, slots=True)
 class PoolExportRow:
     """Legacy `pools_database.db :: PoolList` row materialized by the exporter."""
 
@@ -140,6 +149,23 @@ class PoolsRepository:
                 identifier,
             )
         return deleted is not None
+
+    async def get_settlement_target(self, identifier: str) -> PoolSettlementTarget | None:
+        """Return the pool host/name for settlement fetches, or None when unavailable."""
+        async with self._database.acquire() as connection:
+            rows = await connection.fetch(
+                "SELECT identifier, name, COALESCE(host, ip::text) AS host "
+                "FROM pools WHERE identifier = $1",
+                identifier,
+            )
+        if not rows or rows[0]["host"] is None:
+            return None
+        row = rows[0]
+        return PoolSettlementTarget(
+            identifier=str(row["identifier"]),
+            name=str(row["name"]),
+            host=str(row["host"]),
+        )
 
     async def list_for_export(self) -> tuple[PoolExportRow, ...]:
         """Return all pools in legacy `PoolList` column format."""

@@ -157,9 +157,10 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
     `PoolLogin` (otherwise `No PoolID provided`). `PoolsRepository.record_sync` updates
     the pool's `cpu`, `ram`, `connections` and `lastsync` and, when
     `blocks.blockIncrease > 0`, increments `chain_state.blocks` in the same PostgreSQL
-    transaction; success returns `SyncOK`. Pool reward/worker settlement from the
-    legacy pool JSON endpoints (and the `post` flag) is not implemented yet and remains
-    a separate slice.
+    transaction; success returns `SyncOK`. When the payload has `post=true` and the
+    handler has a `PoolSettlementService`, it settles the pool's reward/worker JSON
+    endpoints after the telemetry transaction; settlement errors are logged and still
+    return `SyncOK` (telemetry stays committed).
   - `JOB`: keeps the protocol-compatible `BAD,Update your miner` response so legacy
     miners are redirected to current software. Unknown command names and malformed lines
     return the generic protocol error and never silently drop the connection.
@@ -215,13 +216,16 @@ Pure, testable logic with no network, Redis or SQL dependencies:
   `transactions.py` provides `transfer`, which locks both accounts inside one transaction,
   checks existence and funds, updates both balances with `version = version + 1`, and
   inserts the signed transfer movement with a generated 20-byte hex `tx_hash`. The peer IP
-  is stored as `INET` when parseable and `NULL` otherwise. It also provides
+  is stored as `INET` when parseable and `NULL` otherwise. `credit_pool_rewards` credits a
+  validated `PoolRewardBatch` idempotently per `pool_id:batch_id:entry_id` key in one
+  transaction, returning credited/skipped counts. It also provides
   `get_recent_for_user(username, limit)`, selecting explicit history columns
   (`ts, username, delta, recipient, memo, tx_hash`) ordered by `id DESC`.
   `pools.py` provides `add_pool` (`INSERT ... ON CONFLICT (identifier) DO NOTHING
   RETURNING identifier`), `login_pool` (updates host/IP/port, marks the pool online and
   clears connections), `record_sync` (updates CPU/RAM/connections/lastsync and increments
-  `chain_state.blocks` in one transaction), `remove_pool`
+  `chain_state.blocks` in one transaction), `get_settlement_target` (pool name and
+  host/ip for settlement fetches), `remove_pool`
   (`DELETE ... RETURNING identifier`) and `list_pools` (explicit columns for admin
   inspection). Pool hosts are stored verbatim in `pools.host`; `pools.ip` is populated
   only when the host parses as an IP address.
@@ -248,6 +252,9 @@ Pure, testable logic with no network, Redis or SQL dependencies:
   `position`), `add_alt_username` (`INSERT ... ON CONFLICT (ip_addr, username) DO NOTHING`
   assigning `MAX(position) + 1`), `get_chain_account` and `add_chain_account`
   (`ON CONFLICT (address) DO NOTHING`).
+- `pool_settlement.py`: fetch/validate pool reward and worker JSON endpoints and settle
+  them through the repositories and miner registry (used by `PoolSync` when `post=true`;
+  the gateway owns and closes the shared `httpx.AsyncClient`).
 - `firewall.py`: csf-compatible IPv4/IPv6 ban backend used by the legacy facade.
   Validates targets with `ipaddress`, honours the optional `config/whitelisted.txt`
   whitelist, and executes `csf -td <ip>` / `csf -d <ip>` through `subprocess.run` with an
@@ -374,10 +381,22 @@ PoolSync (JSON) ─▶ Pydantic validation
   `NO,Identifier not found`.
 - Pool telemetry and the block counter change atomically; a missing pool rolls back
   without incrementing blocks.
-- Reward/worker settlement is still planned: the legacy pool JSON endpoints
-  (`rewards_*.json`, `workers_*.json`, `post` flag) are not fetched in this slice.
-  When implemented, retries with the same `idempotency_key` must never double-credit;
-  `idempotency_key` format: `pool_id:batch_id:entry_id`.
+- Reward/worker settlement (`post=true`) runs `PoolSettlementService.settle(pool_id)`:
+  it resolves the pool host/name (`PoolsRepository.get_settlement_target`), fetches
+  `http://<host>/rewards_<urlencoded name>.json` (required) and
+  `http://<host>/workers_<urlencoded name>.json` (optional; failures are logged without
+  blocking rewards) through `httpx.AsyncClient` (15 s timeout, 1 MiB payload cap).
+- `rewards_*.json` schema: `{"batch_id": "...", "entries": [{"id": "...", "username":
+  "...", "amount": "1.5"}]}`. Entries are validated into `PoolRewardBatch` (positive
+  finite `Decimal` amounts, unique entry ids, identifier-safe batch/entry components).
+  `TransactionRepository.credit_pool_rewards` inserts a `kind='reward'` transaction with
+  idempotency key `pool_id:batch_id:entry_id` (`INSERT ... SELECT ... WHERE EXISTS user
+  ... ON CONFLICT (idempotency_key) DO NOTHING RETURNING id`) and only then increments the
+  user's balance/version in the same transaction; retries and unknown users are skipped
+  without double-crediting.
+- `workers_*.json` accepts a `threadid -> worker` mapping or a list of worker objects
+  with `MinerHeartbeat` fields; valid entries are persisted through
+  `MinerRegistryWorker.touch` (PostgreSQL + Redis TTL) and malformed entries are skipped.
 
 ### 4.4 Transfer
 
