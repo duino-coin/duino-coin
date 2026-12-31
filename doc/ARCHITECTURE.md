@@ -75,8 +75,11 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
 
 - Stateless `asyncio` process(es), horizontally scalable behind Caddy or `SO_REUSEPORT`.
 - `server.py`: `GatewayServer` uses `asyncio.start_server` with a `2048 + 2` byte stream
-  limit, 60 s idle timeout, 10 s per-command timeout, one newline-terminated response
-  per command, and graceful listener/client shutdown. Each accepted socket requires a
+  limit, 60 s idle timeout, 10 s per-command timeout, one unterminated response
+  per command (matching legacy `Server.send_data`; `duco-pools-rs` compares replies
+  byte-for-byte), and graceful listener/client shutdown. Unterminated commands are also
+  accepted after a short 50 ms grace period (needed by `duco-pools-rs`, which sends
+  `PoolLogin`/`PoolLogout` without a trailing newline). Each accepted socket requires a
   slot from `ConnectionLimiter` (released on disconnect). The handler tracks the
   connection's session token: successful `LOGI` updates it, re-login revokes the previous
   token, and connection close revokes the current token. It also tracks the pool
@@ -850,7 +853,13 @@ All infrastructure runs with Docker Compose:
   gateway via `extra_hosts: host.docker.internal:host-gateway`).
 - When the gateway runs as a container on the same Compose network, set
   `DUCO_GATEWAY_HOST` to the gateway service name instead.
-- Caddy admin API stays internal to the container network; only `2806-2815` are published.
+- Caddy also serves HTTP on port 80 (`DUCO_DOMAIN`, default `:80`; host binding
+  `DUCO_HTTP_BIND`, default `127.0.0.1`; ports 80 and 443 are published for optional
+  automatic HTTPS when `DUCO_DOMAIN` is a public hostname) and reverse-proxies
+  `/pool_sync/*` and `/poolsyncdata/*` to `$DUCO_GATEWAY_HOST:8080` (the gateway
+  health/HTTP API port).
+- Caddy admin API stays internal to the container network; only `2806-2815` and the
+  optional HTTP port are published.
 - TLS: Caddy terminates HTTP; raw protocol keeps passthrough to a TLS-enabled gateway or is
   terminated at the layer 4 proxy as clients are upgraded.
 - Compose volumes: `postgres_data`, `redis_data`, `caddy_data`, `caddy_config`.
@@ -865,8 +874,8 @@ All infrastructure runs with Docker Compose:
   volume for exporter outputs (`EXPORTER_*` env), and Caddy proxies to `gateway:2806-2815`.
 - Application can also run as `systemd` units (`duco-gateway@.service`,
   `duco-worker.service`) with `SIGTERM` graceful shutdown and connection draining.
-- Only protocol ports are published by Caddy; PostgreSQL and Redis stay on the internal
-  network/localhost.
+- Protocol ports and the HTTP pool-sync endpoint are published by Caddy; PostgreSQL and
+  Redis stay on the internal network/localhost.
 
 ---
 

@@ -61,3 +61,15 @@
 		}
 	}
 }
+
+{$DUCO_DOMAIN::80} {
+	handle /pool_sync/* {
+		reverse_proxy {$DUCO_GATEWAY_HOST:host.docker.internal}:8080
+	}
+	handle /poolsyncdata/* {
+		reverse_proxy {$DUCO_GATEWAY_HOST:host.docker.internal}:8080
+	}
+	handle {
+		respond "Not found" 404
+	}
+}

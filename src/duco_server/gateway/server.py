@@ -51,6 +51,7 @@ DEFAULT_HOST: Final = "0.0.0.0"  # noqa: S104 - protocol listener is configured/
 DEFAULT_PORT: Final = 2806
 DEFAULT_IDLE_TIMEOUT_SECONDS: Final = 60.0
 DEFAULT_COMMAND_TIMEOUT_SECONDS: Final = 10.0
+COMMAND_LINE_GRACE_SECONDS: Final = 0.05
 PROTOCOL_ERROR_RESPONSE: Final = "NO,Invalid request"
 INTERNAL_ERROR_RESPONSE: Final = "NO,Internal server error"
 TOO_MANY_CONNECTIONS_RESPONSE: Final = "NO,Too many connections"
@@ -216,6 +217,7 @@ class GatewayServer:
             self._metrics.connection_opened()
         session_token: str | None = None
         pool_identifier: str | None = None
+        pending = bytearray()
         try:
             if self._greeting is not None and not await self._safe_write(
                 writer,
@@ -224,10 +226,7 @@ class GatewayServer:
                 return
             while True:
                 try:
-                    raw_line = await asyncio.wait_for(
-                        reader.readline(),
-                        timeout=self._idle_timeout,
-                    )
+                    raw_line = await self._read_raw_line(reader, pending)
                 except TimeoutError:
                     break
                 except ValueError:
@@ -305,6 +304,42 @@ class GatewayServer:
                 self._metrics.connection_closed()
             await _close_writer(writer)
             reset_correlation_id(correlation_token)
+
+    async def _read_raw_line(
+        self,
+        reader: asyncio.StreamReader,
+        pending: bytearray,
+    ) -> bytes:
+        """Read a newline-terminated line, also accepting complete unterminated commands."""
+        read = getattr(reader, "read", None)
+        if not callable(read):
+            return await asyncio.wait_for(reader.readline(), timeout=self._idle_timeout)
+        while True:
+            newline_index = pending.find(b"\n")
+            if newline_index >= 0:
+                line = bytes(pending[: newline_index + 1])
+                del pending[: newline_index + 1]
+                return line
+            timeout = COMMAND_LINE_GRACE_SECONDS if pending else self._idle_timeout
+            try:
+                chunk = await asyncio.wait_for(read(MAX_LINE_BYTES + 2), timeout=timeout)
+            except TimeoutError:
+                if pending:
+                    line = bytes(pending)
+                    pending.clear()
+                    return line
+                return b""
+            if not chunk:
+                if pending:
+                    line = bytes(pending)
+                    pending.clear()
+                    return line
+                return b""
+            pending.extend(chunk)
+            if len(pending) > MAX_LINE_BYTES + 2 and b"\n" not in pending:
+                line = bytes(pending)
+                pending.clear()
+                return line
 
     async def _dispatch(
         self,
@@ -403,7 +438,9 @@ class GatewayServer:
         response: str,
     ) -> bool:
         try:
-            writer.write(f"{response}\n".encode())
+            # Legacy Server.send_data sends the response without a trailing newline;
+            # duco-pools-rs compares replies by exact equality (`LoginOK`, `LogoutOK`).
+            writer.write(response.encode())
             await writer.drain()
         except (ConnectionError, OSError):
             return False

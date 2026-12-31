@@ -507,6 +507,36 @@ async def test_failed_login_does_not_create_or_revoke_session() -> None:
     assert balance.calls == [(BalanceCommand(), None)]
 
 
+class FakeChunkReader:
+    """StreamReader fake exposing read() for unterminated command tests."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self.chunks = deque(chunks)
+
+    async def read(self, size: int) -> bytes:
+        del size
+        if not self.chunks:
+            return b""
+        return self.chunks.popleft()
+
+
+async def test_unterminated_pool_login_command_is_processed() -> None:
+    pools = FakePools()
+    server, _, _, _ = _make_server(pools=pools)
+    server._greeting = "4.0"
+    login = (
+        b"PoolLogin," + b'{"host":"1.2.3.4","port":6000,"version":"0.3",'
+        b'"identifier":"pool-1","name":"pool"}'
+    )
+    reader = FakeChunkReader([login])
+    writer = FakeWriter()
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == ["4.0", "LoginOK"]
+    assert len(pools.login_calls) == 1
+
+
 async def test_connection_sends_greeting_when_configured() -> None:
     server, _, _, _ = _make_server()
     server._greeting = "4.0"
@@ -527,6 +557,7 @@ async def test_pool_logout_command_is_dispatched() -> None:
     await server.handle_connection(reader, writer)  # type: ignore[arg-type]
 
     assert writer.responses() == ["LogoutOK"]
+    assert writer.chunks == [b"LogoutOK"]
     assert pools.logout_calls == ["pool-1"]
 
 

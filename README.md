@@ -165,8 +165,12 @@ drain every 30 s, backups daily at 03:00 UTC. Queued jobs: `run_alt_ip_check_tas
 
 ## duco-pools-rs compatibility
 
-The gateway greets each connection with `SERVER_VER` (default `4.0`), supports
-`PoolLogin`, `PoolLogout`, `PoolSync` and serves the pool HTTP API on the health port:
+The gateway greets each connection with `SERVER_VER` (default `4.0`), sends replies
+without a trailing newline like legacy `send_data`, accepts commands without a trailing
+newline after a short grace period (`duco-pools-rs` sends `PoolLogin`/`PoolLogout` that
+way), supports `PoolLogin`, `PoolLogout`, `PoolSync` and serves the pool HTTP API on the
+health port (also exposed through Caddy on port 80/443 at `/pool_sync/` and
+`/poolsyncdata/`):
 `POST /pool_sync/` (multipart `rewards`/`workers` files + query telemetry),
 `GET /poolsyncdata/curve.json` (`POOL_CURVE_FILE`) and `GET /poolsyncdata/bans.json`.
 Legacy reward maps `{"user": 1.23}` and short-key worker JSON (`u/h/a/r/d/sft/...`) are
@@ -222,8 +226,9 @@ docker compose up -d --build
 
 Compose builds the multi-stage `Dockerfile` and runs `postgres`, `redis`, `gateway`
 (health port `127.0.0.1:8080`), `worker` (`arq duco_server.workers.tasks.WorkerSettings`)
-and `caddy`. The worker stores exporter read-models in the `worker_data:/data` volume
-(`EXPORTER_OUTPUT_DIR`, `EXPORTER_PUBLIC_DIR`).
+and `caddy` (TCP `2806-2815` plus HTTP/HTTPS `80`/`443` for `/pool_sync/` and
+`/poolsyncdata/`). The worker stores exporter read-models in the `worker_data:/data`
+volume (`EXPORTER_OUTPUT_DIR`, `EXPORTER_PUBLIC_DIR`).
 
 ## REST API contract test
 
