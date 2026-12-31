@@ -35,6 +35,8 @@ from duco_server.workers.exporter import (
     build_parser,
     build_prices_json,
     read_jailed_usernames,
+    read_pool_rewards_difficulty,
+    read_system_stats,
     sync_notices,
     write_banned_txt,
     write_json_atomic,
@@ -499,6 +501,37 @@ def test_exporter_parser_defaults() -> None:
     assert args.public_dir == Path(".")
     assert args.jailed_file == Path("config/jailed.txt")
     assert args.notices_dir is None
+
+
+def test_read_pool_rewards_difficulty_reads_net_difficulty(tmp_path: Path) -> None:
+    rewards_file = tmp_path / "poolrewards.json"
+    rewards_file.write_text(
+        json.dumps({"NET": {"difficulty": 200000}}),
+        encoding="utf-8",
+    )
+    assert read_pool_rewards_difficulty(rewards_file) == 200000
+    assert read_pool_rewards_difficulty(None) == 0
+    assert read_pool_rewards_difficulty(tmp_path / "missing.json") == 0
+
+    rewards_file.write_text(json.dumps({"NET": {"difficulty": -5}}), encoding="utf-8")
+    assert read_pool_rewards_difficulty(rewards_file) == 0
+    rewards_file.write_text("{bad", encoding="utf-8")
+    assert read_pool_rewards_difficulty(rewards_file) == 0
+    rewards_file.write_text(json.dumps({"NET": {"difficulty": True}}), encoding="utf-8")
+    assert read_pool_rewards_difficulty(rewards_file) == 0
+
+
+def test_read_system_stats_rounds_cpu_and_ram(monkeypatch: Any) -> None:
+    from duco_server.workers import exporter as exporter_module
+
+    class FakeMemory:
+        percent = 37.25
+
+    monkeypatch.setattr(exporter_module.psutil, "cpu_percent", lambda interval: 12.345)
+    monkeypatch.setattr(exporter_module.psutil, "virtual_memory", lambda: FakeMemory())
+    stats = read_system_stats()
+    assert stats.cpu_percent == 12.3
+    assert stats.ram_percent == 37.2
 
 
 def test_jailed_reader_and_notice_sync_helpers(tmp_path: Path) -> None:

@@ -1,6 +1,10 @@
 """Pools domain: registration validation, sync, rewards and payload rules."""
 
+import hashlib
+import hmac
+import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Final
@@ -37,6 +41,43 @@ class InvalidPoolPortError(ValueError):
 
 class InvalidRewardBatchError(ValueError):
     """Pool reward batch or entry is malformed."""
+
+
+POOL_SIGNATURE_PATTERN: Final = r"^[0-9a-fA-F]{64}$"
+
+
+def canonical_pool_payload(payload: Mapping[str, object]) -> bytes:
+    """Serialize unsigned pool payload fields as canonical compact JSON."""
+    unsigned = {key: value for key, value in payload.items() if key != "signature"}
+    return json.dumps(
+        unsigned,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def sign_pool_payload(payload: Mapping[str, object], secret: str | bytes) -> str:
+    """Compute the hex HMAC-SHA256 signature for a structured pool payload."""
+    key = secret.encode("utf-8") if isinstance(secret, str) else secret
+    if not key:
+        raise ValueError("pool HMAC secret must not be empty")
+    return hmac.new(key, canonical_pool_payload(payload), hashlib.sha256).hexdigest()
+
+
+def verify_pool_signature(
+    payload: Mapping[str, object],
+    signature: str | None,
+    secret: str | bytes,
+) -> bool:
+    """Verify a pool payload signature in constant time."""
+    if not signature:
+        return False
+    try:
+        expected = sign_pool_payload(payload, secret)
+    except ValueError:
+        return False
+    return hmac.compare_digest(expected, signature)
 
 
 @dataclass(frozen=True, slots=True)

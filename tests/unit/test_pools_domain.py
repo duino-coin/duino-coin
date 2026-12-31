@@ -14,8 +14,11 @@ from duco_server.domain.pools import (
     PoolRewardBatch,
     PoolRewardEntry,
     build_pool_registration_request,
+    canonical_pool_payload,
     reward_idempotency_key,
+    sign_pool_payload,
     validate_pool_identifier,
+    verify_pool_signature,
 )
 
 
@@ -102,3 +105,23 @@ def test_reward_batch_and_idempotency_key_validation() -> None:
         reward_idempotency_key("pool-1", "batch-1", "bad id")
     with pytest.raises(InvalidPoolIdentifierError, match="identifier"):
         reward_idempotency_key("bad id", "batch-1", "e1")
+
+
+def test_pool_payload_signature_is_canonical_and_constant_time_verified() -> None:
+    payload = {"identifier": "pool-1", "blocks": {"blockIncrease": 2}, "cpu": 1.5}
+    signature = sign_pool_payload(payload, "secret")
+
+    assert len(signature) == 64
+    assert canonical_pool_payload(payload) == (
+        b'{"blocks":{"blockIncrease":2},"cpu":1.5,"identifier":"pool-1"}'
+    )
+    assert canonical_pool_payload({**payload, "signature": "ignored"}) == (
+        canonical_pool_payload(payload)
+    )
+    assert verify_pool_signature(payload, signature, "secret") is True
+    assert verify_pool_signature(payload, signature.upper(), "secret") is False
+    assert verify_pool_signature(payload, None, "secret") is False
+    assert verify_pool_signature({**payload, "cpu": 9.9}, signature, "secret") is False
+    assert verify_pool_signature(payload, signature, "other") is False
+    with pytest.raises(ValueError, match="secret"):
+        sign_pool_payload(payload, "")

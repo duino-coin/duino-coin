@@ -4,7 +4,7 @@ from functools import lru_cache
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import SecretStr, field_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -71,6 +71,13 @@ class Settings(BaseSettings):
     ports: str = "2806-2815"
     health_host: str = "127.0.0.1"
     health_port: int | None = None
+    tls_certfile: str | None = None
+    tls_keyfile: str | None = None
+    tls_client_ca: str | None = None
+    tls_require_client_cert: bool = False
+    pool_tls_certfile: str | None = None
+    pool_tls_keyfile: str | None = None
+    pool_tls_cafile: str | None = None
     log_level: str = "INFO"
     smtp_host: str | None = None
     smtp_port: int = 587
@@ -124,6 +131,32 @@ class Settings(BaseSettings):
             raise ValueError("HEALTH_PORT must be between 1 and 65535")
         return value
 
+    @field_validator(
+        "tls_certfile",
+        "tls_keyfile",
+        "tls_client_ca",
+        "pool_tls_certfile",
+        "pool_tls_keyfile",
+        "pool_tls_cafile",
+    )
+    @classmethod
+    def _tls_paths_are_valid(cls, value: str | None) -> str | None:
+        if value is not None and (not value or value.strip() != value):
+            raise ValueError("TLS paths must not be empty or padded with whitespace")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_tls_settings(self) -> "Settings":
+        if bool(self.tls_certfile) != bool(self.tls_keyfile):
+            raise ValueError("TLS_CERTFILE and TLS_KEYFILE must be set together")
+        if self.tls_client_ca and not self.tls_certfile:
+            raise ValueError("TLS_CLIENT_CA requires TLS_CERTFILE and TLS_KEYFILE")
+        if self.tls_require_client_cert and not self.tls_client_ca:
+            raise ValueError("TLS_REQUIRE_CLIENT_CERT requires TLS_CLIENT_CA")
+        if bool(self.pool_tls_certfile) != bool(self.pool_tls_keyfile):
+            raise ValueError("POOL_TLS_CERTFILE and POOL_TLS_KEYFILE must be set together")
+        return self
+
 
 @lru_cache
 def get_settings() -> Settings:
@@ -144,6 +177,11 @@ class AdminSettings(BaseSettings):
     redis_url: str
     tronscan_api_key: SecretStr | None = None
     server_ver: str = "2.0.0"
+    pool_rewards_file: str = "config/poolrewards.json"
+    exporter_output_dir: str = "config"
+    exporter_public_dir: str = "."
+    exporter_jailed_file: str = "config/jailed.txt"
+    exporter_notices_dir: str | None = None
 
     @field_validator("database_url")
     @classmethod

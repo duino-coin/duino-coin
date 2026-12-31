@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import ssl
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Final, assert_never
@@ -38,6 +40,8 @@ from duco_server.gateway.protocol import (
     parse_line,
 )
 from duco_server.gateway.ratelimit import ConnectionLimiter
+from duco_server.infra.logging_config import reset_correlation_id, set_correlation_id
+from duco_server.infra.metrics import Metrics
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +53,25 @@ PROTOCOL_ERROR_RESPONSE: Final = "NO,Invalid request"
 INTERNAL_ERROR_RESPONSE: Final = "NO,Internal server error"
 TOO_MANY_CONNECTIONS_RESPONSE: Final = "NO,Too many connections"
 UPDATE_MINER_RESPONSE: Final = "BAD,Update your miner"
+
+_COMMAND_METRIC_NAMES: Final = {
+    LoginCommand: "LOGI",
+    RegisterCommand: "REGI",
+    ChangePasswordCommand: "CHGP",
+    BalanceCommand: "BALA",
+    SendCommand: "SEND",
+    UserExistsCommand: "UEXI",
+    TransactionsCommand: "GTXL",
+    PoolLoginCommand: "PoolLogin",
+    PoolSyncCommand: "PoolSync",
+    PoolLoginAddCommand: "PoolLoginAdd",
+    PoolLoginRemoveCommand: "PoolLoginRemove",
+    VerCommand: "VER",
+    PingCommand: "PING",
+    MotdCommand: "MOTD",
+    JobCommand: "JOB",
+    DisconnectCommand: "DISC",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +99,8 @@ class GatewayServer:
         port: int = DEFAULT_PORT,
         idle_timeout: float = DEFAULT_IDLE_TIMEOUT_SECONDS,
         command_timeout: float = DEFAULT_COMMAND_TIMEOUT_SECONDS,
+        metrics: Metrics | None = None,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         if not 0 <= port <= 65535:
             raise ValueError("port must be between 0 and 65535")
@@ -95,6 +120,8 @@ class GatewayServer:
         self._port = port
         self._idle_timeout = idle_timeout
         self._command_timeout = command_timeout
+        self._metrics = metrics
+        self._ssl_context = ssl_context
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._writers: set[asyncio.StreamWriter] = set()
@@ -103,12 +130,21 @@ class GatewayServer:
         """Start listening for protocol connections."""
         if self._server is not None:
             raise RuntimeError("gateway server is already started")
-        self._server = await asyncio.start_server(
-            self._on_client_connected,
-            host=self._host,
-            port=self._port,
-            limit=MAX_LINE_BYTES + 2,
-        )
+        if self._ssl_context is not None:
+            self._server = await asyncio.start_server(
+                self._on_client_connected,
+                host=self._host,
+                port=self._port,
+                limit=MAX_LINE_BYTES + 2,
+                ssl=self._ssl_context,
+            )
+        else:
+            self._server = await asyncio.start_server(
+                self._on_client_connected,
+                host=self._host,
+                port=self._port,
+                limit=MAX_LINE_BYTES + 2,
+            )
         return self._server
 
     async def serve_forever(self) -> None:
@@ -155,13 +191,19 @@ class GatewayServer:
         writer: asyncio.StreamWriter,
     ) -> None:
         """Process one client connection until EOF, timeout or protocol failure."""
+        correlation_token = set_correlation_id()
         peer_ip = _peer_ip(writer)
         if not await self._connection_limiter.acquire(peer_ip):
+            if self._metrics is not None:
+                self._metrics.record_error("gateway", "too_many_connections")
             await self._safe_write(writer, TOO_MANY_CONNECTIONS_RESPONSE)
             await _close_writer(writer)
+            reset_correlation_id(correlation_token)
             return
 
         self._writers.add(writer)
+        if self._metrics is not None:
+            self._metrics.connection_opened()
         session_token: str | None = None
         pool_identifier: str | None = None
         try:
@@ -188,6 +230,8 @@ class GatewayServer:
                         break
                     continue
 
+                command_name = _command_metric_name(command)
+                started_at = time.perf_counter()
                 try:
                     dispatched = await asyncio.wait_for(
                         self._dispatch(
@@ -199,13 +243,33 @@ class GatewayServer:
                         timeout=self._command_timeout,
                     )
                 except TimeoutError:
+                    if self._metrics is not None:
+                        self._metrics.observe_command(
+                            command_name,
+                            outcome="timeout",
+                            duration_seconds=time.perf_counter() - started_at,
+                        )
+                        self._metrics.record_error("gateway", "command_timeout")
                     logger.warning("protocol command timed out")
                     await self._safe_write(writer, INTERNAL_ERROR_RESPONSE)
                     break
                 except Exception:
+                    if self._metrics is not None:
+                        self._metrics.observe_command(
+                            command_name,
+                            outcome="error",
+                            duration_seconds=time.perf_counter() - started_at,
+                        )
+                        self._metrics.record_error("gateway", "handler_error")
                     logger.exception("unhandled protocol handler error")
                     await self._safe_write(writer, INTERNAL_ERROR_RESPONSE)
                     break
+                if self._metrics is not None:
+                    self._metrics.observe_command(
+                        command_name,
+                        outcome="ok",
+                        duration_seconds=time.perf_counter() - started_at,
+                    )
 
                 if dispatched.new_session_token is not None:
                     if session_token is not None and session_token != dispatched.new_session_token:
@@ -222,7 +286,10 @@ class GatewayServer:
             self._writers.discard(writer)
             with suppress(Exception):
                 await self._connection_limiter.release(peer_ip)
+            if self._metrics is not None:
+                self._metrics.connection_closed()
             await _close_writer(writer)
+            reset_correlation_id(correlation_token)
 
     async def _dispatch(
         self,
@@ -301,6 +368,8 @@ class GatewayServer:
         try:
             await self._auth.revoke_session(token)
         except Exception:
+            if self._metrics is not None:
+                self._metrics.record_error("gateway", "revoke_session")
             logger.exception("failed to revoke session token")
 
     async def _safe_write(
@@ -314,6 +383,10 @@ class GatewayServer:
         except (ConnectionError, OSError):
             return False
         return True
+
+
+def _command_metric_name(command: Command) -> str:
+    return _COMMAND_METRIC_NAMES.get(type(command), type(command).__name__)
 
 
 def _peer_ip(writer: asyncio.StreamWriter) -> str:

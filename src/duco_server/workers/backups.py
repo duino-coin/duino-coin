@@ -5,10 +5,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import shutil
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Final, Protocol
 
 from duco_server.config import get_backup_settings
@@ -99,6 +102,23 @@ class BackupOutcome:
 
 
 @dataclass(frozen=True, slots=True)
+class RestoreCheckOutcome:
+    """Result of restoring the latest backup into a scratch target directory."""
+
+    command: tuple[str, ...]
+    target_dir: Path
+    returncode: int
+    stdout: str
+    stderr: str
+    pg_version_found: bool
+
+    @property
+    def succeeded(self) -> bool:
+        """Return whether restore exited cleanly and produced a PostgreSQL data dir."""
+        return self.returncode == 0 and self.pg_version_found
+
+
+@dataclass(frozen=True, slots=True)
 class BackupWorker:
     """Plan weekly full/daily incremental PITR backups and run the tool."""
 
@@ -137,6 +157,68 @@ class BackupWorker:
         if self.pgdata is None:
             raise ValueError("pgdata is required for wal-g backups")
         return (binary, "backup-push", self.pgdata)
+
+    def build_restore_command(self, target_dir: Path) -> tuple[str, ...]:
+        """Build the argv tuple to restore the latest backup into target_dir."""
+        if self.pgdata is not None and not self.pgdata.strip():
+            raise ValueError("pgdata must not be empty")
+        binary = self.binary or self.tool.value
+        if self.tool is BackupTool.PGBACKREST:
+            return (
+                binary,
+                f"--stanza={self.stanza}",
+                f"--pg1-path={target_dir}",
+                "restore",
+            )
+        return (binary, "backup-fetch", str(target_dir), "LATEST")
+
+    async def verify_restore(
+        self,
+        *,
+        target_dir: Path | None = None,
+    ) -> RestoreCheckOutcome | None:
+        """Restore the latest backup to a scratch dir and verify PG_VERSION exists."""
+        cleanup = target_dir is None
+        if target_dir is None:
+            target = Path(tempfile.mkdtemp(prefix="duco-restore-check-"))
+        else:
+            target = target_dir
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                logger.exception("failed to create restore target %s", target)
+                return None
+            if any(target.iterdir()):
+                logger.warning("restore target %s is not empty", target)
+                return None
+        try:
+            command = self.build_restore_command(target)
+            result = await self.runner.run(command)
+            pg_version_found = (target / "PG_VERSION").is_file()
+        except Exception:
+            logger.exception("restore verification failed")
+            return None
+        finally:
+            if cleanup:
+                shutil.rmtree(target, ignore_errors=True)
+        outcome = RestoreCheckOutcome(
+            command=command,
+            target_dir=target,
+            returncode=result.returncode,
+            stdout=result.stdout,
+            stderr=result.stderr,
+            pg_version_found=pg_version_found,
+        )
+        if outcome.succeeded:
+            logger.info("restore verification succeeded: %s", " ".join(command))
+        else:
+            logger.error(
+                "restore verification failed (exit=%d, pg_version=%s): %s",
+                result.returncode,
+                pg_version_found,
+                result.stderr.strip(),
+            )
+        return outcome
 
     async def run_once(self, *, kind: BackupKind | None = None) -> BackupOutcome | None:
         """Run one backup, returning None when execution could not be started."""
@@ -197,6 +279,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="run one backup cycle and exit",
     )
     parser.add_argument(
+        "--restore-check",
+        action="store_true",
+        help="restore the latest backup into a scratch directory and verify it",
+    )
+    parser.add_argument(
+        "--restore-target",
+        type=Path,
+        default=None,
+        help="optional empty target directory for --restore-check",
+    )
+    parser.add_argument(
         "--kind",
         choices=("auto", "full", "incr"),
         default="auto",
@@ -244,6 +337,11 @@ async def run_backup_worker(args: argparse.Namespace) -> int:
         binary=args.binary if args.binary is not None else settings.backup_binary,
         interval_seconds=args.interval,
     )
+    if args.restore_check:
+        restore_outcome = await worker.verify_restore(
+            target_dir=args.restore_target,
+        )
+        return 0 if restore_outcome is not None and restore_outcome.succeeded else 1
     if args.once:
         kind = None if args.kind == "auto" else BackupKind(args.kind)
         outcome = await worker.run_once(kind=kind)

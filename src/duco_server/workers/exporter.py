@@ -17,6 +17,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Final
 
+import psutil
+
 from duco_server.config import get_admin_settings
 from duco_server.infra.db import Database
 from duco_server.infra.repos.blocks import (
@@ -75,6 +77,45 @@ MINER_DISTRIBUTION_KEYS: Final = (
     "Arduino",
     "Other",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class SystemStats:
+    """Host utilization embedded in `api.json`."""
+
+    cpu_percent: float
+    ram_percent: float
+
+
+def read_system_stats() -> SystemStats:
+    """Sample current host CPU and RAM utilization percentages."""
+    cpu = round(float(psutil.cpu_percent(interval=0.1)), 1)
+    ram = round(float(psutil.virtual_memory().percent), 1)
+    return SystemStats(cpu_percent=cpu, ram_percent=ram)
+
+
+def read_pool_rewards_difficulty(path: Path | None) -> int:
+    """Read `NET.difficulty` from the legacy poolrewards JSON when available."""
+    if path is None:
+        return 0
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError) as exc:
+        logger.warning("failed to read pool rewards file %s: %s", path, exc)
+        return 0
+    if not isinstance(raw, dict):
+        return 0
+    net = raw.get("NET")
+    if not isinstance(net, dict):
+        return 0
+    difficulty = net.get("difficulty")
+    if isinstance(difficulty, bool) or not isinstance(difficulty, (int, float)):
+        return 0
+    if difficulty < 0:
+        return 0
+    return int(difficulty)
 
 
 @dataclass(frozen=True, slots=True)
@@ -345,6 +386,9 @@ def build_api_json(
     chain_state: ChainState,
     banned: Sequence[str],
     jailed: Sequence[str] = (),
+    cpu_usage: float = 0.0,
+    ram_usage: float = 0.0,
+    current_difficulty: int = 0,
 ) -> dict[str, object]:
     """Build the aggregated legacy `api.json` server-status payload."""
     price_payload = build_prices_json(prices)
@@ -375,8 +419,8 @@ def build_api_json(
         "Server version": _server_version_value(server_version),
         "Active connections": active_miners,
         "Open threads": active_miners,
-        "Server CPU usage": 0.0,
-        "Server RAM usage": 0.0,
+        "Server CPU usage": round(cpu_usage, 1),
+        "Server RAM usage": round(ram_usage, 1),
         "Last update": aware_now.strftime("%d/%m/%Y %H:%M:%S (UTC)"),
         "Last sync": int(aware_now.timestamp()),
         "Net energy usage": _scientific_prefix("W", net_wattage, 2),
@@ -393,6 +437,12 @@ def build_api_json(
             1,
             giga=True,
         ),
+        "Fast miners hashrate": _scientific_prefix(
+            "H/s",
+            0.0,
+            1,
+            giga=True,
+        ),
         "Duco price": price_payload["max"],
         "Duco price XMG": price_payload["xmg"],
         "Duco price BCH": price_payload["bch"],
@@ -403,9 +453,10 @@ def build_api_json(
         "Duco SunSwap price": price_payload["sunswap"],
         "Duco PancakeSwap price": price_payload["pancake"],
         "Duco SushiSwap price": price_payload["sushi"],
+        "Duco UbeSwap price": price_payload.get("ubeswap", 0.0),
         "Registered users": stats.registered_users,
         "All-time mined DUCO": float(stats.total_balance),
-        "Current difficulty": 0,
+        "Current difficulty": current_difficulty,
         "Mined blocks": chain_state.blocks,
         "Last block hash": chain_state.last_block_hash,
         "Kolka": {"Jailed": len(jailed), "Banned": len(banned)},
@@ -494,6 +545,7 @@ class ExporterWorker:
     public_dir: Path = Path(".")
     jailed_file: Path = Path("config/jailed.txt")
     notices_source_dir: Path | None = None
+    pool_rewards_file: Path | None = Path("config/poolrewards.json")
     server_version: str = "2.0.0"
     interval_seconds: float = DEFAULT_EXPORT_INTERVAL_SECONDS
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
@@ -516,6 +568,11 @@ class ExporterWorker:
             chain_state = await self.blocks.get_chain_state()
             price_rows = await self.prices.latest_prices()
             jailed_rows = await asyncio.to_thread(read_jailed_usernames, self.jailed_file)
+            system_stats = await asyncio.to_thread(read_system_stats)
+            current_difficulty = await asyncio.to_thread(
+                read_pool_rewards_difficulty,
+                self.pool_rewards_file,
+            )
             directory = self.output_dir
             public = self.public_dir
             notices_written = 0
@@ -582,6 +639,9 @@ class ExporterWorker:
                     chain_state=chain_state,
                     banned=banned_rows,
                     jailed=jailed_rows,
+                    cpu_usage=system_stats.cpu_percent,
+                    ram_usage=system_stats.ram_percent,
+                    current_difficulty=current_difficulty,
                 ),
             )
         except Exception:
@@ -669,6 +729,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="optional source directory of JSON notices published to <output-dir>/notices",
     )
+    parser.add_argument(
+        "--pool-rewards-file",
+        type=Path,
+        default=Path("config/poolrewards.json"),
+        help="legacy poolrewards.json used for api.json Current difficulty",
+    )
     return parser
 
 
@@ -688,6 +754,7 @@ async def run_exporter_worker(args: argparse.Namespace) -> int:
             public_dir=args.public_dir,
             jailed_file=args.jailed_file,
             notices_source_dir=args.notices_dir,
+            pool_rewards_file=args.pool_rewards_file,
             server_version=settings.server_ver,
             interval_seconds=args.interval,
         )

@@ -11,6 +11,7 @@ from typing import Final
 from redis.asyncio import Redis as AsyncRedis
 
 from duco_server.infra.db import Database
+from duco_server.infra.metrics import Metrics
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,7 @@ class HealthServer:
         host: str = "127.0.0.1",
         port: int = 8080,
         ready_check: Callable[[], Awaitable[bool]],
+        metrics: Metrics | None = None,
     ) -> None:
         if (
             not host
@@ -48,6 +50,7 @@ class HealthServer:
         self._host = host
         self._port = port
         self._ready_check = ready_check
+        self._metrics = metrics
         self._server: asyncio.AbstractServer | None = None
 
     @property
@@ -140,6 +143,14 @@ class HealthServer:
             if ready:
                 return _response(200, "ok\n", head_only=method == "HEAD")
             return _response(503, "not ready\n", head_only=method == "HEAD")
+        if path == "/metrics" and self._metrics is not None:
+            body, content_type = self._metrics.render()
+            return _raw_response(
+                200,
+                body,
+                content_type=content_type,
+                head_only=method == "HEAD",
+            )
         return _response(404, "not found\n", head_only=method == "HEAD")
 
 
@@ -150,36 +161,56 @@ def _response(
     extra_headers: tuple[str, ...] = (),
     head_only: bool = False,
 ) -> bytes:
+    return _raw_response(
+        status,
+        body.encode("utf-8"),
+        content_type="text/plain; charset=utf-8",
+        extra_headers=extra_headers,
+        head_only=head_only,
+    )
+
+
+def _raw_response(
+    status: int,
+    body: bytes,
+    *,
+    content_type: str,
+    extra_headers: tuple[str, ...] = (),
+    head_only: bool = False,
+) -> bytes:
     reason = _STATUS_REASONS.get(status, "Error")
-    body_bytes = body.encode("utf-8")
     headers = (
         f"HTTP/1.1 {status} {reason}\r\n"
-        "Content-Type: text/plain; charset=utf-8\r\n"
-        f"Content-Length: {len(body_bytes)}\r\n"
+        f"Content-Type: {content_type}\r\n"
+        f"Content-Length: {len(body)}\r\n"
         "Connection: close\r\n" + "".join(extra_headers) + "\r\n"
     )
     payload = headers.encode("latin-1")
     if head_only:
         return payload
-    return payload + body_bytes
+    return payload + body
 
 
 def create_ready_check(
     database: Database,
     redis: AsyncRedis,
+    metrics: Metrics | None = None,
 ) -> Callable[[], Awaitable[bool]]:
     """Build a readiness probe that checks PostgreSQL and Redis reachability."""
 
     async def ready() -> bool:
+        ready_value = False
         try:
             async with database.acquire() as connection:
                 value = await connection.fetchval("SELECT 1")
-            if value != 1:
-                return False
-            pong = await redis.ping()
-            return bool(pong)
+            if value == 1:
+                pong = await redis.ping()
+                ready_value = bool(pong)
         except Exception:
             logger.warning("readiness check failed", exc_info=True)
-            return False
+            ready_value = False
+        if metrics is not None:
+            metrics.set_ready(ready_value)
+        return ready_value
 
     return ready

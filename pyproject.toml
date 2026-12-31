@@ -12,10 +12,13 @@ dependencies = [
     "asyncpg>=0.32.0",
     "bcrypt>=5.1.0",
     "httpx>=0.29.0",
+    "prometheus-client>=0.27.0",
+    "psutil>=7.2.2",
     "pydantic-settings>=2.16.4",
     "redis>=8.2.1",
     "sqlalchemy[asyncio]>=2.1.10",
     "textual>=8.2.8",
+    "uvloop>=0.22 ; sys_platform != 'win32'",
 ]
 
 [build-system]
@@ -83,4 +86,5 @@ dev = [
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.8",
+    "types-psutil>=7.2.2.20261223",
 ]

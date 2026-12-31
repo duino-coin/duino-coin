@@ -256,6 +256,7 @@ def test_worker_settings_registers_functions_and_cron_jobs() -> None:
         "run_exporter_task",
         "run_promo_task",
         "run_backup_task",
+        "run_backup_restore_check_task",
         "run_alt_ip_check_task",
         "run_alt_chain_check_task",
     }
@@ -266,6 +267,7 @@ def test_worker_settings_registers_functions_and_cron_jobs() -> None:
         "run_exporter_task",
         "run_promo_task",
         "run_backup_task",
+        "run_backup_restore_check_task",
     }
     assert cron_by_name["run_prices_task"].minute == set(range(0, 60, 5))
     assert cron_by_name["run_exporter_task"].second == set(range(0, 60, 10))
@@ -280,13 +282,14 @@ def test_worker_settings_builds_arq_worker() -> None:
 
     async def check() -> None:
         worker = create_worker(tasks.WorkerSettings)
-        assert len(worker.cron_jobs) == 5
+        assert len(worker.cron_jobs) == 6
         for name in (
             "run_prices_task",
             "run_miner_registry_task",
             "run_exporter_task",
             "run_promo_task",
             "run_backup_task",
+            "run_backup_restore_check_task",
             "run_alt_ip_check_task",
             "run_alt_chain_check_task",
             "cron:run_prices_task",

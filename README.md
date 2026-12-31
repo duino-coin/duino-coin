@@ -87,7 +87,15 @@ python -m duco_server.workers.backups --interval 86400
 ```
 
 Commands are executed directly (no shell) with a one-hour timeout and captured output;
-`--kind full|incr|auto` overrides the weekday schedule for a single run.
+`--kind full|incr|auto` overrides the weekday schedule for a single run. Verify a restore
+into a scratch directory (checks `PG_VERSION`, then cleans up):
+
+```bash
+python -m duco_server.workers.backups --restore-check
+python -m duco_server.workers.backups --restore-check --restore-target /tmp/restore-test
+```
+
+The arq worker also runs `run_backup_restore_check_task` every Sunday at 05:00 UTC.
 
 ## REST compatibility facade
 
@@ -155,13 +163,57 @@ drain every 30 s, backups daily at 03:00 UTC. Queued jobs: `run_alt_ip_check_tas
 `run_alt_chain_check_task`. The module-level CLI workers (`python -m duco_server.workers.*
 --once`) remain available for one-off runs.
 
-## Health endpoints
+## Health endpoints, metrics and logs
 
 Set `HEALTH_PORT` (and optionally `HEALTH_HOST`, default `127.0.0.1`) to expose tiny
 HTTP probes alongside the gateway:
 
 - `GET /healthz` → `200 ok` (liveness).
 - `GET /readyz` → `200 ok` when PostgreSQL `SELECT 1` and Redis `PING` succeed, else `503 not ready`.
+- `GET /metrics` → Prometheus exposition (connections, commands by name/outcome, latency
+  histogram, shares, errors, last PoolSync timestamp, readiness).
+
+Gateway and arq worker log structured JSON (`timestamp`, `level`, `component`,
+`correlation_id`, ...); each connection gets a correlation id. The gateway and arq worker
+use `uvloop` on non-Windows platforms when installed (`uvloop>=0.24`).
+
+## Pool HMAC and TLS/mTLS
+
+When `HMAC_SECRET` is set, `PoolLogin`, `PoolSync` and `PoolLoginAdd` payloads must include
+a hex HMAC-SHA256 `signature` over canonical compact JSON of the payload excluding
+`signature` (`sign_pool_payload` in `domain/pools.py`). Invalid/missing signatures return
+`NO,Invalid signature`. Optional gateway TLS/mTLS: `TLS_CERTFILE`, `TLS_KEYFILE`,
+`TLS_CLIENT_CA`, `TLS_REQUIRE_CLIENT_CERT=true`; outbound pool settlement HTTPS client
+certs: `POOL_TLS_CERTFILE`, `POOL_TLS_KEYFILE`, `POOL_TLS_CAFILE`.
+
+## Legacy ETL
+
+Import legacy production SQLite data into PostgreSQL (idempotent, batched, with per-table
+read/written/skipped report):
+
+```bash
+python -m duco_server.workers.etl --legacy-dir /path/to/duino-coin-master-server --batch-size 1000
+python -m duco_server.workers.etl --legacy-dir /path/to/master-server --tables users,transactions
+```
+
+## Docker deployment
+
+```bash
+docker compose up -d --build
+```
+
+Compose builds the multi-stage `Dockerfile` and runs `postgres`, `redis`, `gateway`
+(health port `127.0.0.1:8080`), `worker` (`arq duco_server.workers.tasks.WorkerSettings`)
+and `caddy`. The worker stores exporter read-models in the `worker_data:/data` volume
+(`EXPORTER_OUTPUT_DIR`, `EXPORTER_PUBLIC_DIR`).
+
+## REST API contract test
+
+`tests/contract/test_app_compat.py` checks `compat/Server.py` against the production
+`app.py`/`Server.py` checkout (default sibling `../duino-coin-master-server`, override with
+`DUCO_PROD_APP`): every imported symbol must exist and path/version constants must match.
+`api.json` now reports real CPU/RAM via `psutil` and difficulty from
+`POOL_REWARDS_FILE` (`poolrewards.json` `NET.difficulty`, `0` when absent).
 
 ## Contributing
 Contributions are welcome! If you'd like to help improve Duino-Coin, please check out our [Contribution Guide](CONTRIBUTING.md).

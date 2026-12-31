@@ -88,6 +88,7 @@ class PoolLoginPayload(_PoolModel):
     identifier: Annotated[str, Field(pattern=_IDENTIFIER_PATTERN)]
     name: Annotated[str, Field(min_length=1, max_length=128)]
     version: Annotated[float, Field(gt=0)]
+    signature: Annotated[str | None, Field(pattern=r"^[0-9a-fA-F]{64}$")] = None
 
 
 class PoolLoginAddPayload(_PoolModel):
@@ -98,6 +99,7 @@ class PoolLoginAddPayload(_PoolModel):
     identifier: Annotated[str, Field(pattern=_IDENTIFIER_PATTERN)]
     name: Annotated[str, Field(min_length=1, max_length=128)]
     hidden: bool = False
+    signature: Annotated[str | None, Field(pattern=r"^[0-9a-fA-F]{64}$")] = None
 
 
 class PoolSyncBlocks(_PoolModel):
@@ -114,6 +116,7 @@ class PoolSyncPayload(_PoolModel):
     ram: Annotated[float, Field(ge=0)]
     connections: Annotated[int, Field(ge=0)]
     post: bool = False
+    signature: Annotated[str | None, Field(pattern=r"^[0-9a-fA-F]{64}$")] = None
 
 
 @dataclass(frozen=True, slots=True)

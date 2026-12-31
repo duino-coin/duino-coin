@@ -147,7 +147,11 @@ Redis 7, Caddy as edge proxy and Docker for the infrastructure.
   - `PoolLogin`: `PoolHandler` rejects protocol versions below `0.3` with `LoginFailed`,
     refreshes an existing pool's `host`/`ip`/`port`, sets `status = 'True'` and resets
     `connections = 0` through `PoolsRepository.login_pool`, and returns legacy `LoginOK`
-    or `NO,Identifier not found`.
+    or `NO,Identifier not found`. When `HMAC_SECRET` is configured, `PoolLogin`,
+    `PoolSync` and `PoolLoginAdd` payloads require a hex HMAC-SHA256 `signature` computed
+    over canonical compact JSON of the payload fields excluding `signature`; invalid or
+    missing signatures return `NO,Invalid signature` before any state change (the HMAC
+    comparison is constant-time).
   - `PoolLoginAdd`, `PoolLoginRemove`: shared-secret-protected pool list management.
     `POOL_PASSWORD` is compared with `hmac.compare_digest`; when unset these commands
     return `NO,Pool management disabled`. Add inserts a pool and returns `LoginOK` or
@@ -193,7 +197,7 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 | `accounts.py` | Users, verification, password hashing, bans, trustscore. New passwords use Argon2id for both registration and password changes; legacy bcrypt hashes remain verifiable and are transparently rehashed to Argon2id on successful login. Usernames follow `^[A-Za-z0-9_-]{1,64}$`; emails are trimmed/lowercased; new passwords are limited to 1024 bytes |
 | `transactions.py` | Rewards, transfers, balances, history, idempotency. Transfer validation requires a positive finite amount representable as `NUMERIC(30,10)` (at most 20 integer digits and 10 fractional digits after trimming trailing fractional zeros), a valid recipient distinct from the sender and a single-line memo of at most 256 characters; `-` maps to `None` for legacy clients |
 | `mining.py` | Validated `MinerHeartbeat` active-miner records (thread id, username, telemetry, IP); DUCO-S1 `MiningJob` creation (`create_mining_job`: nonce in `[0, 100*difficulty]`, `expected_hash = sha1(last_block_hash + nonce)` for protocol compatibility, injectable nonce); `validate_share`/`is_valid_share` accepting decimal, binary (`0b...`) or integer nonces and returning rejection reasons; block rolls (`should_generate_block` on roll `1`, `draw_block_roll`, legacy `BLOCK_PROBABILITY = 500000`); `generate_block` producing `MiningBlock(hash, "username (algorithm)", reward)` with default `BLOCK_REWARD = 28.11` and SHA-1 hash when omitted (when `JOB` is enabled) |
-| `pools.py` | Pool field validation used by admin tooling (`validate_pool_identifier`, `build_pool_registration_request`: identifier/name/host/port/flag constraints matching the protocol and schema); future pool sync/payload signature rules |
+| `pools.py` | Pool field validation (`validate_pool_identifier`, `build_pool_registration_request`), reward batch models/idempotency keys, and HMAC helpers (`canonical_pool_payload`, `sign_pool_payload`, `verify_pool_signature`) |
 
 ### 3.3 Infrastructure (`infra/`)
 
@@ -272,18 +276,20 @@ Pure, testable logic with no network, Redis or SQL dependencies:
 or `python -m duco_server.workers.tasks`). `startup` opens shared PostgreSQL, Redis and
 `httpx` clients in `ctx` (closing partial resources on failure); `shutdown` closes them.
 `WorkerSettings` registers task functions and unique cron jobs: prices every 5 minutes,
-miner registry every minute, exporter every 10 seconds, promo drain every 30 seconds, and
-backups daily at 03:00 UTC (2 h timeout). `run_alt_ip_check_task` and
-`run_alt_chain_check_task` are exposed as on-demand jobs for queued alt checks; Redis
-connection settings come from `REDIS_URL`.
+miner registry every minute, exporter every 10 seconds, promo drain every 30 seconds,
+backups daily at 03:00 UTC, and a restore verification every Sunday at 05:00 UTC (2 h
+timeout). `run_alt_ip_check_task` and `run_alt_chain_check_task` are exposed as
+on-demand jobs for queued alt checks; Redis connection settings come from `REDIS_URL`.
+`main()` runs arq's async worker on `uvloop` when available.
 
 | Worker | Purpose |
 |---|---|
 | `tasks.py` | arq `WorkerSettings`, shared startup/shutdown context and cron/job entrypoints for prices, miner registry, exporter, promo, backups and alt checks |
 | `prices.py` | `DucoPriceFetcher` fetches DUCO exchange rates + CoinGecko prices concurrently with `httpx` (timeout 15 s), optionally Magi statistics and TronScan SunSwap balances (`TRONSCAN_API_KEY` header), and an optional legacy `chain_prices.json`; `PriceWorker.run_once` upserts the UTC day into `price_history`, and `run_forever` repeats every 5 min. CLI: `python -m duco_server.workers.prices [--once] [--interval SECONDS] [--chain-prices PATH]` |
 | `miner_registry.py` | `MinerRegistryWorker.touch` validates a `MinerHeartbeat` through the domain and upserts `miner_sessions` with `last_seen`/`expires_at = now + TTL` (default 120 s), then caches the JSON snapshot at `miner:{threadid}` with the same TTL; Redis cache failures are logged without failing the heartbeat. `run_once` deletes expired `miner_sessions` rows and their Redis keys, `run_forever` sweeps every `--interval` seconds (default 60 s) and logs sweep errors without exiting. CLI: `python -m duco_server.workers.miner_registry [--once] [--interval SECONDS]` |
-| `exporter.py` | `ExporterWorker` materializes SQLite read-models under `--output-dir` (default `config/`): `minerapi.db :: Miners` from unexpired `miner_sessions`, `transactions.db :: Transactions` from all movements (absolute `delta` as legacy positive `amount`), and `pools_database.db :: PoolList`. Each table lives in a WAL-mode SQLite file and is replaced inside one `BEGIN IMMEDIATE` transaction, so REST readers see either the previous or the new snapshot. Under `--output-dir` it also writes `prices.json` (latest asset prices rounded to 6 decimals, legacy default keys filled with `0.0`, `max` derived when absent). Under `--public-dir` (default `.`) it atomically writes legacy public feeds (`tmp` + `os.replace`): `api.json` (server version from `SERVER_VER`, active miners/threads, hashrates, energy estimate, miner distribution, prices, registered/total DUCO, chain state, Kolka banned count and top-10 richest), `foundBlocks.json` (hash-keyed `Date`/`Time`/`Finder`/`Amount generated`), `balances.json` (username → `"<rounded> DUCO"` for positive balances, richest first), `transactions.json` (hash-keyed `Date`/`Time`/`Sender`/`Recipient`/`Amount`), `banned.txt` (one banned username per line) and `jailed.json` (JSON array read from `--jailed-file`, default `config/jailed.txt`, with comments/blank/duplicates removed). With `--notices-dir`, valid `*.json` notices are copied atomically to `<output-dir>/notices/` and invalid JSON is skipped with a warning. `api.json` `Kolka.Jailed` counts jailed usernames. `run_once` returns row counts or `None` on failure (logging the error); `run_forever` repeats every `--interval` seconds (default 10 s). CLI: `python -m duco_server.workers.exporter [--once] [--interval SECONDS] [--output-dir PATH] [--public-dir PATH] [--jailed-file PATH] [--notices-dir PATH]` |
-| `backups.py` | `BackupWorker` plans a weekly full backup on Sunday (`weekday() == 6`) and daily incremental backups otherwise, building argv tuples for `pgbackrest --stanza=... --type=full|incr backup` or `wal-g backup-push <PGDATA>` (WAL-G ignores `--kind` and derives deltas from its env configuration; `BACKUP_PGDATA` is required). Commands run through `asyncio.create_subprocess_exec` without a shell and capture stdout/stderr with a 1 h timeout (`SubprocessBackupRunner`). `run_once` returns a `BackupOutcome` (or `None` if execution could not start); `run_forever` repeats every `--interval` seconds (default 24 h). CLI: `python -m duco_server.workers.backups [--once] [--kind auto|full|incr] [--interval SECONDS] [--tool pgbackrest|wal-g] [--stanza STANZA] [--pgdata PATH] [--binary PATH]` |
+| `exporter.py` | `ExporterWorker` materializes SQLite read-models under `--output-dir` (default `config/`): `minerapi.db :: Miners` from unexpired `miner_sessions`, `transactions.db :: Transactions` from all movements (absolute `delta` as legacy positive `amount`), and `pools_database.db :: PoolList`. Each table lives in a WAL-mode SQLite file and is replaced inside one `BEGIN IMMEDIATE` transaction, so REST readers see either the previous or the new snapshot. Under `--output-dir` it also writes `prices.json` (latest asset prices rounded to 6 decimals, legacy default keys filled with `0.0`, `max` derived when absent). Under `--public-dir` (default `.`) it atomically writes legacy public feeds (`tmp` + `os.replace`): `api.json` (server version from `SERVER_VER`, active miners/threads, hashrates, energy estimate, miner distribution, prices, registered/total DUCO, chain state, real CPU/RAM usage from `psutil`, `Current difficulty` from `--pool-rewards-file`/`POOL_REWARDS_FILE`, Kolka jailed/banned count and top-10 richest), `foundBlocks.json` (hash-keyed `Date`/`Time`/`Finder`/`Amount generated`), `balances.json` (username → `"<rounded> DUCO"` for positive balances, richest first), `transactions.json` (hash-keyed `Date`/`Time`/`Sender`/`Recipient`/`Amount`), `banned.txt` (one banned username per line) and `jailed.json` (JSON array read from `--jailed-file`, default `config/jailed.txt`, with comments/blank/duplicates removed). With `--notices-dir`, valid `*.json` notices are copied atomically to `<output-dir>/notices/` and invalid JSON is skipped with a warning. `api.json` `Kolka.Jailed` counts jailed usernames. `run_once` returns row counts or `None` on failure (logging the error); `run_forever` repeats every `--interval` seconds (default 10 s). CLI: `python -m duco_server.workers.exporter [--once] [--interval SECONDS] [--output-dir PATH] [--public-dir PATH] [--jailed-file PATH] [--notices-dir PATH] [--pool-rewards-file PATH]` |
+| `backups.py` | `BackupWorker` plans a weekly full backup on Sunday (`weekday() == 6`) and daily incremental backups otherwise, building argv tuples for `pgbackrest --stanza=... --type=full|incr backup` or `wal-g backup-push <PGDATA>` (WAL-G ignores `--kind` and derives deltas from its env configuration; `BACKUP_PGDATA` is required). Commands run through `asyncio.create_subprocess_exec` without a shell and capture stdout/stderr with a 1 h timeout (`SubprocessBackupRunner`). `verify_restore` restores the latest backup into an empty or temporary directory (`pgbackrest --stanza=... --pg1-path=<dir> restore` or `wal-g backup-fetch <dir> LATEST`), verifies `PG_VERSION`, removes temporary dirs, and returns `RestoreCheckOutcome` (`--restore-check [--restore-target PATH]`). `run_once` returns a `BackupOutcome` (or `None` if execution could not start); `run_forever` repeats every `--interval` seconds (default 24 h). CLI: `python -m duco_server.workers.backups [--once] [--restore-check] [--restore-target PATH] [--kind auto|full|incr] [--interval SECONDS] [--tool pgbackrest|wal-g] [--stanza STANZA] [--pgdata PATH] [--binary PATH]` |
+| `etl.py` | `LegacyEtl` imports legacy SQLite tables into PostgreSQL (`python -m duco_server.workers.etl --legacy-dir PATH [--tables a,b] [--batch-size N]`): Users → users (bcrypt/Argon2 hashes, email lowercase/dedupe, created/rig verification metadata, clamped negative balances), Transactions → signed transfer/reward movements with `legacy_tx_id`, blocks, chain_state, pools, normalized alt_accounts/chain_accounts, gift_cards, limits, `prices_<asset>` → price_history, network_stats, balance_history, iot_readings, ducocube tables, temporary_tokens and alt_addresses. Batched parameterized INSERTs are idempotent via conflict clauses; per-table read/written/skipped counts and skip reasons are reported. |
 | `promo.py` | `PromoQueue` stores validated `PromoEmail` JSON payloads in the Redis FIFO `promo:queue` and dead-letters malformed/exhausted entries to `promo:failed`. `PromoWorker` drains the queue through `RateLimiter.check("promo", "emails", policy=...)` (default burst 10, 1 token/s) before each send, leaves entries queued when rate-limited, sends via `Mailer` in a threadpool, increments `attempts` on failure, requeues transient failures and dead-letters after `--max-attempts` (default 3). `run_once` drains until empty/rate-limited/transient failure; `run_forever` repeats every `--interval` seconds (default 30 s). CLI: `python -m duco_server.workers.promo [--once] [--interval SECONDS] [--capacity N] [--refill RATE] [--max-attempts N]` |
 | `alts.py` | `AltAccountChecker` validates IPs/usernames/addresses asynchronously and persists checks. `check_ip` records the first username seen for an IP, reports the ordered cluster for additional usernames, and flags `is_alt` once 3+ distinct usernames share the IP (the first username remains primary and is never flagged/re-inserted); optional whitelisted IPs/usernames skip all writes. `check_chain_account` binds an address to the first username and reports `is_mismatch` with the existing username for later different users (whitelisted usernames skip). CLI: `python -m duco_server.workers.alts check-ip IP USERNAME` or `check-chain ADDRESS USERNAME` (prints `OK`/`OBSERVED`/`ALT`/`LINKED`/`MISMATCH`) |
 | `admin.py` | Admin CLI (`python -m duco_server.workers.admin`, stdlib `argparse`) separated from the server process and authenticated by OS/env access: `balance`, `ban --reason`, `unban` and `pools`. Ban/unban update `users.ban`/`ban_reason`/`version` and insert an `audit_log` row with actor/details in one PostgreSQL transaction |
@@ -307,7 +313,13 @@ connection settings come from `REDIS_URL`.
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | OAuth if needed |
 | `LOG_LEVEL` | Log level |
 | `HEALTH_HOST` | Health HTTP bind address (default `127.0.0.1`) |
-| `HEALTH_PORT` | Optional health HTTP port; probes are disabled when unset |
+| `HEALTH_PORT` | Optional health HTTP port; probes and `/metrics` are disabled when unset |
+| `TLS_CERTFILE` / `TLS_KEYFILE` | Optional gateway TLS certificate/key (both required together) |
+| `TLS_CLIENT_CA` | Optional CA bundle enabling client certificates; `TLS_REQUIRE_CLIENT_CERT=true` enforces mTLS |
+| `POOL_TLS_CERTFILE` / `POOL_TLS_KEYFILE` / `POOL_TLS_CAFILE` | Optional client certificate/CA for outbound pool settlement HTTPS/mTLS |
+| `POOL_REWARDS_FILE` | Legacy `poolrewards.json` path used for `api.json` `Current difficulty` |
+| `EXPORTER_OUTPUT_DIR` / `EXPORTER_PUBLIC_DIR` | Exporter output roots used by arq (defaults `config` and `.`) |
+| `EXPORTER_JAILED_FILE` / `EXPORTER_NOTICES_DIR` | Jail text source and optional notices source directory for the exporter |
 | `BACKUP_TOOL` | `pgbackrest` (default) or `wal-g` |
 | `BACKUP_STANZA` | pgBackRest stanza name (default `duco`) |
 | `BACKUP_PGDATA` | PostgreSQL data directory, required for `wal-g` |
@@ -493,8 +505,8 @@ client ──CHGP,old,new (session)──▶ gateway
   `transactions.db` (`Transactions`) and `pools_database.db` (`PoolList`), and the public
   feeds `api.json`, `jailed.json`, `foundBlocks.json`, `balances.json`,
   `transactions.json` and `banned.txt`, plus `config/prices.json` (and optional
-  `config/notices/*.json`), each cycle. Server CPU/RAM usage and current network
-  difficulty are not stored in PostgreSQL yet and are emitted as `0.0`/`0`.
+  `config/notices/*.json`), each cycle. CPU/RAM are sampled with `psutil`; difficulty
+  comes from the legacy poolrewards file (or `0` when unavailable).
 
 ### 4.8 Prices
 
@@ -729,7 +741,11 @@ remains unchanged, the master server provides two interfaces:
    `config/prices.json`, `config/notices/*.json` (published from `--notices-dir`),
    `foundBlocks.json`, `balances.json`, `transactions.json`, `banned.txt` and
    `jailed.json` (atomic `tmp` + `os.replace` writes), produced by
-   `python -m duco_server.workers.exporter`.
+   `python -m duco_server.workers.exporter`. `tests/contract/test_app_compat.py`
+   verifies that `compat/Server.py` exports every symbol imported by the production
+   `app.py` and that path/version constants match the production `Server.py` literals
+   (skipped when the production checkout is not available; override with
+   `DUCO_PROD_APP`).
 
 2. **Compatibility facade** (`compat/Server.py`): re-exports the symbols the REST service
    imports (`DB_TIMEOUT`, `CONFIG_MINERAPI`, `SERVER_VER`, `buy_finished_mail`,
@@ -756,8 +772,8 @@ copy of `app.py` against generated files and checks its main endpoints.
 | Authentication | Argon2id in threadpool with transparent migration from legacy bcrypt on successful login; atomic Redis rate limit; no master passwords; random-token TTL sessions |
 | SQL | Parameterized queries only; no raw-SQL command interface |
 | Network input | Strict parser, size/field limits, JSON + Pydantic; `ast.literal_eval`, `eval`, `exec`, `pickle` forbidden |
-| Pools | HMAC/mTLS, `hmac.compare_digest`, validated payloads, idempotent rewards |
-| Transport | TLS at the Caddy edge or native TLS in the gateway; only protocol ports exposed |
+| Pools | HMAC-SHA256 payload signatures with constant-time verify, optional TLS/mTLS gateway listeners and outbound pool HTTPS/mTLS client certificates, validated payloads, idempotent rewards |
+| Transport | TLS at Caddy or native TLS/mTLS in the gateway (`TLS_CERTFILE`/`TLS_KEYFILE`/`TLS_CLIENT_CA`); only protocol ports exposed |
 | Isolation | Dedicated `duco` system/container user, `640` file permissions, no shell commands from the server |
 | Errors | Generic messages to clients; details only in structured logs with correlation id |
 | Audit | `audit_log` table for admin actions and sensitive changes |
@@ -775,9 +791,17 @@ copy of `app.py` against generated files and checks its main endpoints.
 - **TTL-driven state**: active miners/sessions expire automatically in Redis/PostgreSQL.
 - **Caching**: Redis for balances (short TTL + invalidation) and public snapshots.
 - **Atomic file writes** for all generated JSON.
+- **Async runtime**: `infra/runtime.py` runs the gateway and arq worker on `uvloop`
+  (`uvloop>=0.24` on non-Windows platforms, marker-gated in dependencies) and falls back
+  to `asyncio.run` where unavailable.
 - **Observability**:
-  - Structured JSON logs (`timestamp`, `level`, `component`, `correlation_id`) with
-    retention and rotation.
+  - Structured JSON logs (`infra/logging_config.py`: `timestamp`, `level`, `component`,
+    `logger`, `message`, `correlation_id`, extra fields and formatted exceptions) wired
+    in the gateway and arq worker; each gateway connection binds a correlation id.
+  - Prometheus metrics (`infra/metrics.py`, `prometheus-client`): active/total
+    connections, commands by name/outcome, command duration histogram (p95), shares by
+    outcome, errors by component/kind, last PoolSync timestamp per pool and readiness
+    gauge, exposed at `GET /metrics` on the health port.
   - Prometheus metrics: active connections, commands/s, shares/s, p95 latency, errors, age
     of last `PoolSync`, queue sizes, DB/Redis connections.
   - Alerts: gateway down, slow DB, Redis down, failed backup, exporter lag, queue above
@@ -817,10 +841,14 @@ All infrastructure runs with Docker Compose:
 
 ### Deployment
 
-- Infrastructure: `docker compose up -d`.
-- Application: gateway and workers run as containers on the same Compose network or as
-  `systemd` units (`duco-gateway@.service`, `duco-worker.service`) with `SIGTERM` graceful
-  shutdown and connection draining.
+- `docker compose up -d --build` builds the multi-stage `Dockerfile` (uv
+  `--frozen --no-dev --no-editable`, non-root `duco` user) and starts `postgres`,
+  `redis`, `gateway`, `worker` and `caddy`. `gateway` runs `python -m duco_server.main`
+  with `HEALTH_PORT=8080` (published on `127.0.0.1:8080`), `worker` runs
+  `arq duco_server.workers.tasks.WorkerSettings` with a persistent `worker_data:/data`
+  volume for exporter outputs (`EXPORTER_*` env), and Caddy proxies to `gateway:2806-2815`.
+- Application can also run as `systemd` units (`duco-gateway@.service`,
+  `duco-worker.service`) with `SIGTERM` graceful shutdown and connection draining.
 - Only protocol ports are published by Caddy; PostgreSQL and Redis stay on the internal
   network/localhost.
 
@@ -875,6 +903,7 @@ All infrastructure runs with Docker Compose:
 │       │   └── repos/          # users, transactions, blocks, pools, alts, prices, miner_sessions
 │       ├── workers/
 │       │   ├── tasks.py
+│       │   ├── etl.py
 │       │   ├── prices.py
 │       │   ├── miner_registry.py
 │       │   ├── exporter.py

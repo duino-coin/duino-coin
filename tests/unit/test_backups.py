@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -34,12 +35,21 @@ class FakeRunner:
     )
     error: Exception | None = None
     commands: list[tuple[str, ...]] = field(default_factory=list)
+    on_run: Callable[[Sequence[str]], None] | None = None
 
     async def run(self, command: Sequence[str]) -> CommandResult:
         self.commands.append(tuple(command))
+        if self.on_run is not None:
+            self.on_run(command)
         if self.error is not None:
             raise self.error
         return self.result
+
+
+def tasks_tempfile() -> object:
+    from duco_server.workers import backups as backups_module
+
+    return backups_module.tempfile
 
 
 def _worker(
@@ -212,6 +222,91 @@ def test_backup_settings_reject_invalid_values(monkeypatch: pytest.MonkeyPatch) 
         BackupSettings(_env_file=None)
 
 
+def test_restore_command_builders() -> None:
+    target = Path("restore-target")
+    pgbackrest = _worker(FakeRunner(), stanza="main")
+    assert pgbackrest.build_restore_command(target) == (
+        "pgbackrest",
+        "--stanza=main",
+        "--pg1-path=restore-target",
+        "restore",
+    )
+    walg = _worker(FakeRunner(), tool=BackupTool.WALG, binary="/bin/wal-g")
+    assert walg.build_restore_command(target) == (
+        "/bin/wal-g",
+        "backup-fetch",
+        "restore-target",
+        "LATEST",
+    )
+
+
+async def test_verify_restore_succeeds_when_restore_produces_pg_version(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "restore"
+    runner = FakeRunner(
+        on_run=lambda command: (target / "PG_VERSION").write_text(
+            "17\n",
+            encoding="utf-8",
+        )
+    )
+    worker = _worker(runner)
+
+    outcome = await worker.verify_restore(target_dir=target)
+
+    assert outcome is not None
+    assert outcome.succeeded is True
+    assert outcome.pg_version_found is True
+    assert outcome.target_dir == target
+    assert runner.commands == [("pgbackrest", "--stanza=duco", f"--pg1-path={target}", "restore")]
+
+
+async def test_verify_restore_rejects_failed_or_nonempty_target(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "empty"
+    runner = FakeRunner(result=CommandResult(returncode=1, stdout="", stderr="restore failed"))
+    worker = _worker(runner)
+
+    outcome = await worker.verify_restore(target_dir=target)
+    assert outcome is not None
+    assert outcome.succeeded is False
+    assert outcome.pg_version_found is False
+
+    nonempty = tmp_path / "nonempty"
+    nonempty.mkdir()
+    (nonempty / "file").write_text("x", encoding="utf-8")
+    assert await worker.verify_restore(target_dir=nonempty) is None
+    assert (
+        await _worker(FakeRunner(error=OSError("binary missing"))).verify_restore(
+            target_dir=tmp_path / "new"
+        )
+        is None
+    )
+
+
+async def test_verify_restore_cleans_up_temporary_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    temp_target = tmp_path / "scratch"
+    monkeypatch.setattr(tasks_tempfile(), "mkdtemp", lambda **kwargs: str(temp_target))
+    temp_target.mkdir()
+    runner = FakeRunner(
+        on_run=lambda command: (temp_target / "PG_VERSION").write_text(
+            "17\n",
+            encoding="utf-8",
+        )
+    )
+    worker = _worker(runner)
+
+    outcome = await worker.verify_restore()
+
+    assert outcome is not None
+    assert outcome.succeeded is True
+    assert not temp_target.exists()
+
+
 def test_backup_parser_defaults_and_kind_choices() -> None:
     parser = build_parser()
     args = parser.parse_args([])
@@ -219,6 +314,8 @@ def test_backup_parser_defaults_and_kind_choices() -> None:
     assert args.kind == "auto"
     assert args.interval == 86400.0
     assert args.tool is None
+    assert args.restore_check is False
+    assert args.restore_target is None
 
     selected = parser.parse_args(["--tool", "wal-g", "--kind", "full"])
     assert selected.tool == "wal-g"

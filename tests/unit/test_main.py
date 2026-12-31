@@ -272,12 +272,12 @@ def test_main_configures_logging_and_runs_gateway(
     settings = _settings(monkeypatch)
     ran: list[object] = []
 
-    def fake_asyncio_run(coroutine: Any) -> None:
+    def fake_run_async(coroutine: Any) -> None:
         ran.append(coroutine)
         coroutine.close()
 
     monkeypatch.setattr(main_module, "get_settings", lambda: settings)
-    monkeypatch.setattr(main_module.asyncio, "run", fake_asyncio_run)
+    monkeypatch.setattr(main_module, "run_async", fake_run_async)
 
     main_module.main()
 

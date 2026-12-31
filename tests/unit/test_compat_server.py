@@ -31,15 +31,15 @@ class FakeFirewall:
 
 
 def test_compat_server_exports_legacy_constants() -> None:
-    assert Server.DB_TIMEOUT == 5
-    assert Server.SERVER_VER == 3.0
+    assert Server.DB_TIMEOUT == 3
+    assert Server.SERVER_VER == 4.0
     assert Server.CONFIG_MINERAPI == "config/minerapi.db"
     assert Server.CONFIG_TRANSACTIONS == "config/transactions.db"
     assert Server.CONFIG_ALTS == "config/alt_accounts.db"
     assert Server.CONFIG_LIMITS == "config/limits.db"
-    assert Server.CONFIG_PRICES_DB == "config/prices.json"
+    assert Server.CONFIG_PRICES_DB == "charts/prices.db"
     assert Server.API_JSON_URI == "api.json"
-    assert Server.CONFIG_JAIL_DUMP == "jailed.json"
+    assert Server.CONFIG_JAIL_DUMP == "/home/debian/websites/poolsyncdata/jailed.json"
     for symbol in (
         "DB_TIMEOUT",
         "CONFIG_MINERAPI",

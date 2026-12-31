@@ -25,6 +25,8 @@ from duco_server.gateway.ratelimit import ConnectionLimiter, RateLimiter
 from duco_server.gateway.server import GatewayServer
 from duco_server.gateway.sessions import SessionStore
 from duco_server.infra.db import Database
+from duco_server.infra.logging_config import configure_logging
+from duco_server.infra.metrics import Metrics
 from duco_server.infra.pool_settlement import (
     DEFAULT_SETTLEMENT_TIMEOUT_SECONDS,
     PoolSettlementService,
@@ -34,6 +36,11 @@ from duco_server.infra.repos.miner_sessions import MinerSessionRepository
 from duco_server.infra.repos.pools import PoolsRepository
 from duco_server.infra.repos.transactions import TransactionRepository
 from duco_server.infra.repos.users import UserRepository
+from duco_server.infra.runtime import run_async
+from duco_server.infra.tls import (
+    create_client_ssl_context,
+    create_server_ssl_context,
+)
 from duco_server.workers.miner_registry import MinerRegistryWorker
 
 logger = logging.getLogger(__name__)
@@ -59,14 +66,34 @@ class GatewayApplication:
             await database.close()
             raise
 
-        http_client = httpx.AsyncClient(timeout=httpx.Timeout(DEFAULT_SETTLEMENT_TIMEOUT_SECONDS))
+        pool_ssl_context = None
+        if settings.pool_tls_cafile or settings.pool_tls_certfile:
+            pool_ssl_context = create_client_ssl_context(
+                certfile=settings.pool_tls_certfile,
+                keyfile=settings.pool_tls_keyfile,
+                cafile=settings.pool_tls_cafile,
+            )
+        http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(DEFAULT_SETTLEMENT_TIMEOUT_SECONDS),
+            verify=pool_ssl_context if pool_ssl_context is not None else True,
+        )
         health_server: HealthServer | None = None
+        metrics = Metrics()
         try:
+            server_ssl_context = None
+            if settings.tls_certfile and settings.tls_keyfile:
+                server_ssl_context = create_server_ssl_context(
+                    certfile=settings.tls_certfile,
+                    keyfile=settings.tls_keyfile,
+                    client_ca=settings.tls_client_ca,
+                    require_client_cert=settings.tls_require_client_cert,
+                )
             if settings.health_port is not None:
                 health_server = HealthServer(
                     host=settings.health_host,
                     port=settings.health_port,
-                    ready_check=create_ready_check(database, redis),
+                    ready_check=create_ready_check(database, redis, metrics),
+                    metrics=metrics,
                 )
             users = UserRepository(database)
             transactions = TransactionRepository(database)
@@ -114,7 +141,9 @@ class GatewayApplication:
             pools = PoolHandler(
                 pools=pool_repository,
                 pool_password=settings.pool_password,
+                hmac_secret=settings.hmac_secret,
                 settlement=settlement,
+                metrics=metrics,
             )
             misc = MiscHandler(server_ver=settings.server_ver)
             servers = tuple(
@@ -128,6 +157,8 @@ class GatewayApplication:
                     misc=misc,
                     connection_limiter=connection_limiter,
                     port=port,
+                    metrics=metrics,
+                    ssl_context=server_ssl_context,
                 )
                 for port in parse_ports(settings.ports)
             )
@@ -212,11 +243,8 @@ async def run_gateway(settings: Settings) -> None:
 def main() -> None:
     """Process entrypoint for the protocol gateway."""
     settings = get_settings()
-    logging.basicConfig(
-        level=settings.log_level.upper(),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-    )
-    asyncio.run(run_gateway(settings))
+    configure_logging(settings.log_level)
+    run_async(run_gateway(settings))
 
 
 if __name__ == "__main__":

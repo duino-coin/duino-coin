@@ -7,8 +7,9 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
-from pydantic import SecretStr
+from pydantic import BaseModel, SecretStr
 
+from duco_server.domain.pools import verify_pool_signature
 from duco_server.gateway.protocol import (
     PoolLoginAddCommand,
     PoolLoginCommand,
@@ -18,6 +19,7 @@ from duco_server.gateway.protocol import (
 from duco_server.infra.repos.pools import PoolRegistrationOutcome, PoolsRepository
 
 if TYPE_CHECKING:
+    from duco_server.infra.metrics import Metrics
     from duco_server.infra.pool_settlement import PoolSettlementService
 
 logger = logging.getLogger(__name__)
@@ -32,6 +34,7 @@ POOL_SYNC_OK_RESPONSE: Final = "SyncOK"
 POOL_SYNC_NO_POOL_RESPONSE: Final = "No PoolID provided"
 POOL_AUTH_FAILED_RESPONSE: Final = "NO,Password Incorrect"
 POOL_MANAGEMENT_DISABLED_RESPONSE: Final = "NO,Pool management disabled"
+POOL_INVALID_SIGNATURE_RESPONSE: Final = "NO,Invalid signature"
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,14 +53,20 @@ class PoolHandler:
         *,
         pools: PoolsRepository,
         pool_password: SecretStr | None = None,
+        hmac_secret: SecretStr | None = None,
         settlement: PoolSettlementService | None = None,
+        metrics: Metrics | None = None,
     ) -> None:
         self._pools = pools
         self._pool_password = pool_password
+        self._hmac_secret = hmac_secret
         self._settlement = settlement
+        self._metrics = metrics
 
     async def handle_login(self, command: PoolLoginCommand) -> PoolLoginResult:
         """Mark a registered pool online when its protocol version is supported."""
+        if not self._signature_ok(command.payload):
+            return PoolLoginResult(response=POOL_INVALID_SIGNATURE_RESPONSE)
         if command.payload.version < MIN_POOL_VERSION:
             return PoolLoginResult(response=POOL_LOGIN_FAILED_RESPONSE)
         updated = await self._pools.login_pool(
@@ -82,6 +91,8 @@ class PoolHandler:
         if pool_identifier is None:
             return POOL_SYNC_NO_POOL_RESPONSE
         payload = command.payload
+        if not self._signature_ok(payload):
+            return POOL_INVALID_SIGNATURE_RESPONSE
         updated = await self._pools.record_sync(
             identifier=pool_identifier,
             cpu=payload.cpu,
@@ -91,6 +102,8 @@ class PoolHandler:
         )
         if not updated:
             return POOL_IDENTIFIER_NOT_FOUND_RESPONSE
+        if self._metrics is not None:
+            self._metrics.record_pool_sync(pool_identifier)
         if payload.post and self._settlement is not None:
             try:
                 await self._settlement.settle(pool_identifier)
@@ -103,6 +116,8 @@ class PoolHandler:
         error = self._management_error(command.password)
         if error is not None:
             return error
+        if not self._signature_ok(command.payload):
+            return POOL_INVALID_SIGNATURE_RESPONSE
         outcome = await self._pools.add_pool(
             identifier=command.payload.identifier,
             name=command.payload.name,
@@ -123,6 +138,21 @@ class PoolHandler:
         if not removed:
             return POOL_IDENTIFIER_NOT_FOUND_RESPONSE
         return POOL_REMOVE_OK_RESPONSE
+
+    def _signature_ok(self, payload: BaseModel) -> bool:
+        if self._hmac_secret is None:
+            return True
+        unsigned = payload.model_dump(
+            by_alias=True,
+            exclude={"signature"},
+            mode="json",
+        )
+        signature = getattr(payload, "signature", None)
+        return verify_pool_signature(
+            unsigned,
+            signature if isinstance(signature, str) else None,
+            self._hmac_secret.get_secret_value(),
+        )
 
     def _management_error(self, supplied: str) -> str | None:
         if self._pool_password is None:

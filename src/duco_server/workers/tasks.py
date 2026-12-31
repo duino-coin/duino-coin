@@ -21,6 +21,7 @@ from duco_server.config import (
 )
 from duco_server.gateway.ratelimit import RateLimiter
 from duco_server.infra.db import Database
+from duco_server.infra.logging_config import configure_logging
 from duco_server.infra.mailer import Mailer
 from duco_server.infra.redis import create_redis_client
 from duco_server.infra.repos.alts import AltsRepository
@@ -30,6 +31,7 @@ from duco_server.infra.repos.pools import PoolsRepository
 from duco_server.infra.repos.prices import PriceRepository
 from duco_server.infra.repos.transactions import TransactionRepository
 from duco_server.infra.repos.users import UserRepository
+from duco_server.infra.runtime import run_async
 from duco_server.workers.alts import (
     AltAccountChecker,
     AltCheckResult,
@@ -39,6 +41,7 @@ from duco_server.workers.backups import (
     BackupOutcome,
     BackupTool,
     BackupWorker,
+    RestoreCheckOutcome,
     SubprocessBackupRunner,
 )
 from duco_server.workers.exporter import ExporterWorker, ExportResult
@@ -158,9 +161,13 @@ async def run_exporter_task(ctx: dict[Any, Any]) -> ExportResult | None:
         blocks=BlocksRepository(database),
         users=UserRepository(database),
         prices=PriceRepository(database),
-        output_dir=Path("config"),
-        public_dir=Path("."),
-        jailed_file=Path("config/jailed.txt"),
+        output_dir=Path(settings.exporter_output_dir),
+        public_dir=Path(settings.exporter_public_dir),
+        jailed_file=Path(settings.exporter_jailed_file),
+        notices_source_dir=(
+            Path(settings.exporter_notices_dir) if settings.exporter_notices_dir else None
+        ),
+        pool_rewards_file=Path(settings.pool_rewards_file),
         server_version=settings.server_ver,
     )
     return await worker.run_once()
@@ -189,6 +196,22 @@ async def run_backup_task(ctx: dict[Any, Any]) -> BackupOutcome | None:
         binary=settings.backup_binary,
     )
     return await worker.run_once()
+
+
+async def run_backup_restore_check_task(
+    ctx: dict[Any, Any],
+) -> RestoreCheckOutcome | None:
+    """Restore the latest backup to a scratch dir and verify PG_VERSION."""
+    del ctx
+    settings = get_backup_settings()
+    worker = BackupWorker(
+        tool=BackupTool(settings.backup_tool),
+        runner=SubprocessBackupRunner(),
+        stanza=settings.backup_stanza,
+        pgdata=settings.backup_pgdata,
+        binary=settings.backup_binary,
+    )
+    return await worker.verify_restore()
 
 
 async def run_alt_ip_check_task(
@@ -243,6 +266,15 @@ _CRON_JOBS = (
         timeout=BACKUP_JOB_TIMEOUT_SECONDS,
         max_tries=1,
     ),
+    cron(
+        run_backup_restore_check_task,
+        weekday="sun",
+        hour=5,
+        minute=0,
+        second=0,
+        timeout=BACKUP_JOB_TIMEOUT_SECONDS,
+        max_tries=1,
+    ),
 )
 
 
@@ -259,6 +291,7 @@ class WorkerSettings:
         run_exporter_task,
         run_promo_task,
         run_backup_task,
+        run_backup_restore_check_task,
         run_alt_ip_check_task,
         run_alt_chain_check_task,
     )
@@ -275,10 +308,11 @@ class WorkerSettings:
 
 def main() -> None:
     """Run the arq worker programmatically as a module."""
-    from arq.worker import run_worker
+    from arq.worker import create_worker
 
-    logging.basicConfig(level=logging.INFO)
-    run_worker(cast(WorkerSettingsType, WorkerSettings))
+    configure_logging(logging.INFO)
+    worker = create_worker(cast(WorkerSettingsType, WorkerSettings))
+    run_async(worker.async_run())
 
 
 if __name__ == "__main__":
