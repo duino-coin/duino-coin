@@ -6,6 +6,7 @@ import json
 import logging
 from contextvars import ContextVar, Token
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Final
 from uuid import uuid4
 
@@ -65,13 +66,27 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, default=str, ensure_ascii=False)
 
 
-def configure_logging(level: str | int = logging.INFO) -> None:
-    """Configure the root logger with the JSON formatter."""
-    handler = logging.StreamHandler()
-    handler.setFormatter(JsonFormatter())
+def configure_logging(
+    level: str | int = logging.INFO,
+    *,
+    log_file: str | None = None,
+) -> None:
+    """Configure root logging as JSON, optionally also appending to a file."""
+    formatter = JsonFormatter()
+    handlers: list[logging.Handler] = []
+    console = logging.StreamHandler()
+    console.setFormatter(formatter)
+    handlers.append(console)
+    if log_file:
+        path = Path(log_file)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        file_handler = logging.FileHandler(path, encoding="utf-8")
+        file_handler.setFormatter(formatter)
+        handlers.append(file_handler)
     root = logging.getLogger()
     root.handlers.clear()
-    root.addHandler(handler)
+    for handler in handlers:
+        root.addHandler(handler)
     if isinstance(level, str):
         root.setLevel(level.upper())
     else:

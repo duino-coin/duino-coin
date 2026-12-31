@@ -25,7 +25,21 @@ python -m duco_server.workers.admin ban alice --reason "multi-account" --actor m
 python -m duco_server.workers.admin unban alice --actor mod
 python -m duco_server.workers.admin pools
 python -m duco_server.workers.admin_tui --refresh-interval 5
+python -m duco_server.workers.admin_tui --log-file logs/duco.log
 ```
+
+The TUI is a 2x2 command console: Console (`DUCO Server $`), live Logs, Connections
+(pools + active miners) and Metrics (CPU/RAM bars + sparklines, connections, sessions,
+miners, hashrate, blocks, users, balance, transactions). Type `help` for all commands:
+`account`, `balance`, `top`, `audit`, `ban`, `unban`, `disconnect`, `verify`,
+`unverify`, `jail`, `unjail`, `whitelist-user`, `unwhitelist-user`, `whitelist-ip`,
+`unwhitelist-ip`, `moderation`, `set-balance`, `pools`, `pool-add`, `pool-remove`,
+`pool-logout`, `firewall`, `fw-unban`, `fw-tempban`, `fw-ban`, `logs`, `loglevel`,
+`clearlogs`, `metrics`, `connections`, `refresh`, `clear`, `exit`.
+Set `LOG_FILE` (for gateway/worker) to write structured JSON logs to a file; the
+Logs pane tails it live (`--log-file PATH` overrides `LOG_FILE`). Firewall commands read
+`csf.deny` + `csf.tempban`; configure `FIREWALL_BINARY`, `FIREWALL_DENY_PATH` and
+`FIREWALL_TEMPBAN_PATH` if needed.
 
 Run the TUI tests without PostgreSQL/Redis using fakes:
 

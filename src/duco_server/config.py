@@ -81,6 +81,7 @@ class Settings(BaseSettings):
     pool_require_hmac: bool = False
     pool_curve_file: str = "config/curve.json"
     log_level: str = "INFO"
+    log_file: str | None = None
     smtp_host: str | None = None
     smtp_port: int = 587
     smtp_user: str | None = None
@@ -141,6 +142,7 @@ class Settings(BaseSettings):
         "pool_tls_keyfile",
         "pool_tls_cafile",
         "pool_curve_file",
+        "log_file",
     )
     @classmethod
     def _tls_paths_are_valid(cls, value: str | None) -> str | None:
@@ -185,6 +187,8 @@ class AdminSettings(BaseSettings):
     exporter_public_dir: str = "."
     exporter_jailed_file: str = "config/jailed.txt"
     exporter_notices_dir: str | None = None
+    log_file: str | None = None
+    log_level: str = "INFO"
 
     @field_validator("database_url")
     @classmethod
@@ -249,8 +253,15 @@ class FirewallSettings(BaseSettings):
     firewall_binary: str = "csf"
     firewall_timeout_seconds: float = 10.0
     firewall_whitelist_path: str = "config/whitelisted.txt"
+    firewall_deny_path: str = "/etc/csf/csf.deny"
+    firewall_tempban_path: str = "/var/lib/csf/csf.tempban"
 
-    @field_validator("firewall_binary", "firewall_whitelist_path")
+    @field_validator(
+        "firewall_binary",
+        "firewall_whitelist_path",
+        "firewall_deny_path",
+        "firewall_tempban_path",
+    )
     @classmethod
     def _paths_are_valid(cls, value: str) -> str:
         if (

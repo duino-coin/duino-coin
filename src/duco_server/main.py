@@ -255,7 +255,7 @@ async def run_gateway(settings: Settings) -> None:
 def main() -> None:
     """Process entrypoint for the protocol gateway."""
     settings = get_settings()
-    configure_logging(settings.log_level)
+    configure_logging(settings.log_level, log_file=settings.log_file)
     run_async(run_gateway(settings))
 
 

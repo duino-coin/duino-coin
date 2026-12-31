@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from pydantic import ValidationError
 from duco_server.config import FirewallSettings
 from duco_server.infra.firewall import (
     Firewall,
+    FirewallBan,
     FirewallCommandResult,
     FirewallError,
     InvalidIPAddressError,
@@ -136,3 +138,100 @@ def test_subprocess_runner_captures_output_and_errors() -> None:
     missing = SubprocessFirewallRunner(timeout_seconds=5)
     with pytest.raises(FirewallError, match="failed to execute"):
         missing.run(["definitely-missing-firewall-binary"])
+
+
+def test_unban_removes_permanent_and_temporary_rules_with_argv() -> None:
+    runner = FakeRunner()
+    firewall = Firewall(runner=runner)
+
+    assert firewall.unban(" 192.0.2.10 ") is True
+    assert runner.commands == [
+        ("csf", "--denyrm", "192.0.2.10"),
+        ("csf", "--temprm", "192.0.2.10"),
+    ]
+
+    assert firewall.unban("2001:db8::1") is True
+    assert runner.commands[-2:] == [
+        ("csf", "--denyrm", "2001:db8::1"),
+        ("csf", "--temprm", "2001:db8::1"),
+    ]
+    with pytest.raises(InvalidIPAddressError):
+        firewall.unban("not-an-ip")
+
+
+def test_unban_accepts_partial_success_and_reports_total_failure() -> None:
+    partial = FakeRunner()
+    original_run = partial.run
+
+    def run_partial(command: Sequence[str]) -> FirewallCommandResult:
+        if "--temprm" in command:
+            partial.commands.append(tuple(command))
+            return FirewallCommandResult(1, "", "no temp entry")
+        return original_run(command)
+
+    partial.run = run_partial  # type: ignore[method-assign]
+    firewall = Firewall(runner=partial)
+    assert firewall.unban("192.0.2.10") is True
+
+    failing = FakeRunner(result=FirewallCommandResult(returncode=1, stdout="", stderr="denied"))
+    with pytest.raises(FirewallError, match="denied"):
+        Firewall(runner=failing).unban("192.0.2.10")
+
+
+def test_list_bans_reads_csf_deny_and_tempban(tmp_path: Path) -> None:
+    deny = tmp_path / "csf.deny"
+    deny.write_text(
+        "# comment\n"
+        "Include /etc/csf/csf.deny.extra\n"
+        "192.0.2.10 # abuse\n"
+        "not-an-ip ignored\n"
+        "203.0.113.0/24 spam\n",
+        encoding="utf-8",
+    )
+    tempban = tmp_path / "csf.tempban"
+    tempban.write_text(
+        "1767224400|198.51.100.7||inout|1209600|lfd brute force\n"
+        "1767224400:198.51.100.8:legacy temp\n"
+        "bad-line\n",
+        encoding="utf-8",
+    )
+    firewall = Firewall(deny_path=deny, tempban_path=tempban, runner=FakeRunner())
+
+    bans = firewall.list_bans()
+
+    assert bans == (
+        FirewallBan("192.0.2.10", "permanent", "abuse"),
+        FirewallBan("203.0.113.0/24", "permanent", "spam"),
+        FirewallBan(
+            "198.51.100.7",
+            "temporary",
+            "lfd brute force",
+            datetime.fromtimestamp(1767224400, tz=UTC),
+        ),
+        FirewallBan(
+            "198.51.100.8",
+            "temporary",
+            "legacy temp",
+            datetime.fromtimestamp(1767224400, tz=UTC),
+        ),
+    )
+
+
+def test_list_bans_handles_missing_files_and_errors(tmp_path: Path) -> None:
+    firewall = Firewall(
+        deny_path=tmp_path / "missing.deny",
+        tempban_path=tmp_path / "missing.tempban",
+        runner=FakeRunner(),
+    )
+    assert firewall.list_bans() == ()
+
+    unreadable = tmp_path / "dir"
+    unreadable.mkdir()
+    with pytest.raises(FirewallError, match="deny file"):
+        Firewall(deny_path=unreadable, runner=FakeRunner()).list_bans()
+    with pytest.raises(FirewallError, match="tempban file"):
+        Firewall(
+            deny_path=tmp_path / "missing.deny",
+            tempban_path=unreadable,
+            runner=FakeRunner(),
+        ).list_bans()

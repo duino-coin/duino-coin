@@ -26,6 +26,14 @@ class UserAdminRecord:
     ban: int
     ban_reason: str
     version: int
+    email: str | None = None
+    warnings: int = 0
+    trustscore: int = 0
+    rig_verified: bool = False
+    reg_country: str = "None"
+    max_miners: int = 2
+    created_at: datetime | None = None
+    last_seen: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,6 +345,65 @@ class UserRepository:
             ban_reason=str(row["ban_reason"]),
             version=int(row["version"]),
         )
+
+    async def get_admin_profile(self, username: str) -> UserAdminRecord | None:
+        """Fetch richer admin details without exposing credential material."""
+        async with self._database.acquire() as connection:
+            row = await connection.fetchrow(
+                "SELECT username, balance, ban, ban_reason, version, email, "
+                "warnings, trustscore, rig_verified, reg_country, max_miners, "
+                "created_at, last_seen FROM users WHERE username = $1",
+                username,
+            )
+        if row is None:
+            return None
+        return UserAdminRecord(
+            username=str(row["username"]),
+            balance=Decimal(str(row["balance"])),
+            ban=int(row["ban"]),
+            ban_reason=str(row["ban_reason"]),
+            version=int(row["version"]),
+            email=None if row["email"] is None else str(row["email"]),
+            warnings=int(row["warnings"]),
+            trustscore=int(row["trustscore"]),
+            rig_verified=bool(row["rig_verified"]),
+            reg_country=str(row["reg_country"]),
+            max_miners=int(row["max_miners"]),
+            created_at=row["created_at"],
+            last_seen=row["last_seen"],
+        )
+
+    async def set_balance(
+        self,
+        username: str,
+        balance: Decimal,
+        *,
+        actor: str,
+    ) -> bool:
+        """Set an account's balance and append an audit entry atomically."""
+        if not balance.is_finite() or balance < 0:
+            raise ValueError("balance must be finite and non-negative")
+        actor_value = _validate_audit_actor(actor)
+        details = json.dumps({"balance": str(balance)}, sort_keys=True)
+        async with self._database.transaction() as connection:
+            updated = await connection.fetchval(
+                "UPDATE users "
+                "SET balance = $2, version = version + 1 "
+                "WHERE username = $1 "
+                "RETURNING username",
+                username,
+                balance,
+            )
+            if updated is None:
+                return False
+            await connection.execute(
+                "INSERT INTO audit_log (actor, action, target, details) "
+                "VALUES ($1, 'set_balance', $2, $3::jsonb)",
+                actor_value,
+                username,
+                details,
+            )
+        return True
 
     async def set_ban(
         self,

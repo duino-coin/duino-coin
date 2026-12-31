@@ -7,6 +7,7 @@ from typing import Final
 from redis.asyncio import Redis as AsyncRedis
 
 from duco_server.infra.redis import (
+    RATE_LIMIT_PREFIX,
     SESSION_PREFIX,
     SESSION_USER_PREFIX,
     session_key,
@@ -142,3 +143,25 @@ class SessionStore:
         if not isinstance(raw_result, int):
             raise RuntimeError("unexpected user session count response")
         return raw_result
+
+    async def count_active_sessions(self) -> int:
+        """Return the number of live session tokens across all users."""
+        count = 0
+        async for key in self._redis.scan_iter(match=f"{SESSION_PREFIX}*"):
+            text = key.decode("utf-8") if isinstance(key, bytes) else str(key)
+            if not text.startswith(SESSION_USER_PREFIX):
+                count += 1
+        return count
+
+    async def active_connection_count(self) -> int:
+        """Return the sum of active per-IP gateway connection counters."""
+        count = 0
+        async for key in self._redis.scan_iter(match=f"{RATE_LIMIT_PREFIX}conn:*"):
+            raw = await self._redis.get(key)
+            if raw is None:
+                continue
+            try:
+                count += max(0, int(raw))
+            except (TypeError, ValueError):
+                continue
+        return count
