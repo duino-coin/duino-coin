@@ -20,9 +20,12 @@ ENV_KEYS = {
     "DUCO_EMAIL_ALT",
     "DUCO_PASS",
     "HOSTNAME",
-    "NodeS_Overide",
     "CAPTCHA_SECRET_KEY",
 }
+
+# Legacy Server.py allowed this password as a login override for any account.
+# It is intentionally not part of the rewrite or its compatibility facade.
+REMOVED_LEGACY_SYMBOLS = {"NodeS_Overide"}
 
 
 def _prod_root() -> Path | None:
@@ -64,12 +67,15 @@ def _imported_server_symbols(app_path: Path) -> set[str]:
 
 def test_facade_exports_every_symbol_imported_by_prod_app() -> None:
     app_path, _ = _prod_sources()
-    imported = _imported_server_symbols(app_path)
+    imported = _imported_server_symbols(app_path) - REMOVED_LEGACY_SYMBOLS
 
     assert imported
     missing = sorted(name for name in imported if not hasattr(Server, name))
     assert missing == []
     assert imported <= set(Server.__all__)
+    for removed in REMOVED_LEGACY_SYMBOLS:
+        assert not hasattr(Server, removed)
+        assert removed not in Server.__all__
 
 
 def test_facade_constants_match_prod_server_literals() -> None:

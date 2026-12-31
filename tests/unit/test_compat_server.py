@@ -40,6 +40,8 @@ def test_compat_server_exports_legacy_constants() -> None:
     assert Server.SERVER_VER == 4.0
     assert isinstance(Server.WRAPPER_KEY, str)
     assert callable(Server.admin_print)
+    assert not hasattr(Server, "NodeS_Overide")
+    assert "NodeS_Overide" not in Server.__all__
     assert Server.CONFIG_MINERAPI == "config/minerapi.db"
     assert Server.CONFIG_TRANSACTIONS == "config/transactions.db"
     assert Server.CONFIG_ALTS == "config/alt_accounts.db"

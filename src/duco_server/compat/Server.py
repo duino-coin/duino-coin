@@ -62,7 +62,6 @@ HOSTNAME: Final = os.environ.get("HOSTNAME", "localhost")
 DUCO_EMAIL: Final = os.environ.get("DUCO_EMAIL", "")
 DUCO_PASS: Final = os.environ.get("DUCO_EMAIL_PASS", "")
 DUCO_EMAIL_ALT: Final = DUCO_EMAIL
-NodeS_Overide: Final = os.environ.get("NODES_OVERRIDE", "")
 CAPTCHA_SECRET_KEY: Final = os.environ.get("CAPTCHA_SECRET_KEY", "")
 WRAPPER_KEY: Final = os.environ.get("WRAPPER_KEY", "")
 
@@ -475,7 +474,6 @@ __all__ = [
     "SERVER_VER",
     "SOCKET_TIMEOUT",
     "WRAPPER_KEY",
-    "NodeS_Overide",
     "acc_check",
     "admin_print",
     "alt_check",
