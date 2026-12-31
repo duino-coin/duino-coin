@@ -236,6 +236,14 @@ class FakePools:
     add_calls: list[PoolLoginAddCommand] = field(default_factory=list)
     remove_calls: list[PoolLoginRemoveCommand] = field(default_factory=list)
 
+    logout_response: str = "LogoutOK"
+    logout_calls: list[str] = field(default_factory=list)
+
+    async def handle_logout(self, command: object) -> str:
+        identifier = getattr(command, "identifier", "")
+        self.logout_calls.append(str(identifier))
+        return self.logout_response
+
     async def handle_login(self, command: PoolLoginCommand) -> PoolLoginResult:
         self.login_calls.append(command)
         identifier = command.payload.identifier if self.login_response == "LoginOK" else None
@@ -497,6 +505,29 @@ async def test_failed_login_does_not_create_or_revoke_session() -> None:
     assert writer.responses() == [LOGIN_INVALID_RESPONSE, "NO,Not logged in"]
     assert auth.revoked == []
     assert balance.calls == [(BalanceCommand(), None)]
+
+
+async def test_connection_sends_greeting_when_configured() -> None:
+    server, _, _, _ = _make_server()
+    server._greeting = "4.0"
+    reader = FakeReader([b"PING\n"])
+    writer = FakeWriter()
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == ["4.0", "Pong!"]
+
+
+async def test_pool_logout_command_is_dispatched() -> None:
+    pools = FakePools()
+    server, _, _, _ = _make_server(pools=pools)
+    reader = FakeReader([b"PoolLogout,pool-1\n"])
+    writer = FakeWriter()
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == ["LogoutOK"]
+    assert pools.logout_calls == ["pool-1"]
 
 
 async def test_legacy_command_responses_and_protocol_fallback() -> None:

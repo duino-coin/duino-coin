@@ -7,6 +7,7 @@ import logging
 import signal
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 from redis.asyncio import Redis as AsyncRedis
@@ -21,6 +22,7 @@ from duco_server.gateway.handlers.misc import MiscHandler
 from duco_server.gateway.handlers.pool_sync import PoolHandler
 from duco_server.gateway.handlers.transfers import SendHandler
 from duco_server.gateway.health import HealthServer, create_ready_check
+from duco_server.gateway.pool_http import PoolSyncHttpHandler
 from duco_server.gateway.ratelimit import ConnectionLimiter, RateLimiter
 from duco_server.gateway.server import GatewayServer
 from duco_server.gateway.sessions import SessionStore
@@ -88,13 +90,6 @@ class GatewayApplication:
                     client_ca=settings.tls_client_ca,
                     require_client_cert=settings.tls_require_client_cert,
                 )
-            if settings.health_port is not None:
-                health_server = HealthServer(
-                    host=settings.health_host,
-                    port=settings.health_port,
-                    ready_check=create_ready_check(database, redis, metrics),
-                    metrics=metrics,
-                )
             users = UserRepository(database)
             transactions = TransactionRepository(database)
             pool_repository = PoolsRepository(database)
@@ -109,6 +104,21 @@ class GatewayApplication:
                 registry=miner_registry,
                 client=http_client,
             )
+            if settings.health_port is not None:
+                pool_http = PoolSyncHttpHandler(
+                    pools=pool_repository,
+                    settlement=settlement,
+                    users=users,
+                    curve_file=Path(settings.pool_curve_file),
+                    metrics=metrics,
+                )
+                health_server = HealthServer(
+                    host=settings.health_host,
+                    port=settings.health_port,
+                    ready_check=create_ready_check(database, redis, metrics),
+                    metrics=metrics,
+                    extra_handler=pool_http,
+                )
             sessions = SessionStore(redis)
             rate_limiter = RateLimiter(redis)
             connection_limiter = ConnectionLimiter(redis)
@@ -142,6 +152,7 @@ class GatewayApplication:
                 pools=pool_repository,
                 pool_password=settings.pool_password,
                 hmac_secret=settings.hmac_secret,
+                require_hmac_signature=settings.pool_require_hmac,
                 settlement=settlement,
                 metrics=metrics,
             )
@@ -159,6 +170,7 @@ class GatewayApplication:
                     port=port,
                     metrics=metrics,
                     ssl_context=server_ssl_context,
+                    greeting=settings.server_ver,
                 )
                 for port in parse_ports(settings.ports)
             )

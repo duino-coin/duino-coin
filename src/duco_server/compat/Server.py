@@ -8,14 +8,17 @@ unless a real backend is available.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Coroutine
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Any, Final
 
 if TYPE_CHECKING:
+    from duco_server.infra.db import Database
     from duco_server.infra.firewall import Firewall
 
 logger = logging.getLogger(__name__)
@@ -131,85 +134,133 @@ def buy_finished_mail(username: str, amount: float) -> bool:
     return True
 
 
-def _lookup_user_email(username: str) -> str | None:
+def _run_coroutine[T](
+    factory: Callable[[], Coroutine[Any, Any, T]],
+) -> T:
+    coroutine = factory()
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coroutine)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(asyncio.run, coroutine).result()
+
+
+async def _with_database[T](
+    action: Callable[[Database], Awaitable[T]],
+) -> T:
+    from duco_server.config import get_admin_settings
+    from duco_server.infra.db import Database as DatabaseClass
+
+    settings = get_admin_settings()
+    database = await DatabaseClass.connect(settings.database_url)
+    try:
+        return await action(database)
+    finally:
+        await database.close()
+
+
+def _legacy_user_field(username: str, column: str) -> object:
     try:
         connection = sqlite3.connect(DATABASE, timeout=DB_TIMEOUT)
         try:
             row = connection.execute(
-                "SELECT email FROM Users WHERE username = ?",
+                f"SELECT {column} FROM Users WHERE username = ? LIMIT 1",  # noqa: S608
                 (username,),
             ).fetchone()
         finally:
             connection.close()
     except sqlite3.Error:
         return None
-    if row is None or row[0] is None:
+    if row is None:
         return None
-    return str(row[0])
+    return row[0]
+
+
+def _lookup_user_email(username: str) -> str | None:
+    async def lookup(database: Database) -> str | None:
+        from duco_server.infra.repos.users import UserRepository
+
+        return await UserRepository(database).get_email(username)
+
+    try:
+        return _run_coroutine(lambda: _with_database(lookup))
+    except Exception:
+        logger.debug("postgres email lookup failed for %s", username, exc_info=True)
+    value = _legacy_user_field(username, "email")
+    return None if value is None else str(value)
 
 
 def user_exists(username: str) -> bool:
-    """Check the legacy SQLite user read-model for a username."""
+    """Check an account through PostgreSQL (fallback: SQLite read-model)."""
+
+    async def query(database: Database) -> bool:
+        from duco_server.infra.repos.users import UserRepository
+
+        return await UserRepository(database).user_exists(username)
+
     try:
-        connection = sqlite3.connect(DATABASE, timeout=DB_TIMEOUT)
-        try:
-            row = connection.execute(
-                "SELECT 1 FROM Users WHERE username = ? LIMIT 1",
-                (username,),
-            ).fetchone()
-        finally:
-            connection.close()
-    except sqlite3.Error:
-        return False
-    return row is not None
+        return _run_coroutine(lambda: _with_database(query))
+    except Exception:
+        return _legacy_user_field(username, "username") is not None
 
 
 def email_exists(email: str) -> bool:
-    """Check the legacy SQLite user read-model for an email address."""
+    """Check an email through PostgreSQL (fallback: SQLite read-model)."""
+
+    async def query(database: Database) -> bool:
+        from duco_server.infra.repos.users import UserRepository
+
+        return await UserRepository(database).email_exists(email)
+
     try:
-        connection = sqlite3.connect(DATABASE, timeout=DB_TIMEOUT)
+        return _run_coroutine(lambda: _with_database(query))
+    except Exception:
         try:
-            row = connection.execute(
-                "SELECT 1 FROM Users WHERE lower(email) = lower(?) LIMIT 1",
-                (email,),
-            ).fetchone()
-        finally:
-            connection.close()
-    except sqlite3.Error:
-        return False
-    return row is not None
+            connection = sqlite3.connect(DATABASE, timeout=DB_TIMEOUT)
+            try:
+                row = connection.execute(
+                    "SELECT 1 FROM Users WHERE lower(email) = lower(?) LIMIT 1",
+                    (email,),
+                ).fetchone()
+            finally:
+                connection.close()
+        except sqlite3.Error:
+            return False
+        return row is not None
 
 
 def get_warnings(username: str) -> int:
-    """Return the warning count for a username from the legacy read-model."""
+    """Return the warning count through PostgreSQL (fallback: SQLite read-model)."""
+
+    async def query(database: Database) -> int:
+        from duco_server.infra.repos.users import UserRepository
+
+        return await UserRepository(database).get_warnings(username)
+
     try:
-        connection = sqlite3.connect(DATABASE, timeout=DB_TIMEOUT)
+        return _run_coroutine(lambda: _with_database(query))
+    except Exception:
+        value = _legacy_user_field(username, "warnings")
         try:
-            row = connection.execute(
-                "SELECT warnings FROM Users WHERE username = ? LIMIT 1",
-                (username,),
-            ).fetchone()
-        finally:
-            connection.close()
-    except sqlite3.Error:
-        return 0
-    return int(row[0]) if row is not None and row[0] is not None else 0
+            return int(str(value)) if value is not None else 0
+        except ValueError:
+            return 0
 
 
 def get_user_ips(username: str) -> list[str]:
-    """Return legacy IP accounts associated with a username."""
+    """Return IP accounts associated with a username through PostgreSQL."""
+
+    async def query(database: Database) -> tuple[str, ...]:
+        from duco_server.infra.repos.alts import AltsRepository
+
+        return await AltsRepository(database).list_ips_for_username(username)
+
     try:
-        connection = sqlite3.connect(CONFIG_ALTS, timeout=DB_TIMEOUT)
-        try:
-            rows = connection.execute(
-                "SELECT ip_addr FROM alt_accounts WHERE usernames LIKE ?",
-                (f"%{username}%",),
-            ).fetchall()
-        finally:
-            connection.close()
-    except sqlite3.Error:
+        return list(_run_coroutine(lambda: _with_database(query)))
+    except Exception:
+        logger.warning("get_user_ips(%s) failed", username, exc_info=True)
         return []
-    return [str(row[0]) for row in rows if row and row[0]]
 
 
 def alt_check(
@@ -218,9 +269,29 @@ def alt_check(
     save: bool = True,
     legacy: bool = True,
 ) -> tuple[bool, str | None]:
-    """Safe legacy alt-account hook (checks are handled asynchronously by workers)."""
-    del ip_addr, username, save, legacy
-    return False, None
+    """Run the PostgreSQL alt-account check synchronously for legacy callers."""
+
+    async def query(database: Database) -> tuple[bool, tuple[str, ...] | None]:
+        from duco_server.infra.repos.alts import AltsRepository
+        from duco_server.workers.alts import AltAccountChecker
+
+        result = await AltAccountChecker(AltsRepository(database)).check_ip(
+            ip_addr,
+            username,
+        )
+        return result.is_alt, result.usernames
+
+    try:
+        is_alt, usernames = _run_coroutine(lambda: _with_database(query))
+    except Exception:
+        logger.warning("alt_check(%s, %s) failed", ip_addr, username, exc_info=True)
+        return False, None
+    if not is_alt and usernames is None:
+        return False, None
+    if usernames is None:
+        return is_alt, None
+    rendered = " ".join(usernames) if legacy else str(list(usernames))
+    return is_alt, rendered
 
 
 def acc_check(
@@ -228,9 +299,23 @@ def acc_check(
     username: str,
     save: bool = True,
 ) -> tuple[bool, str | None]:
-    """Safe legacy chain-account hook (checks are handled by workers)."""
-    del address, username, save
-    return False, None
+    """Run the PostgreSQL chain-account check synchronously for legacy callers."""
+
+    async def query(database: Database) -> tuple[bool, str | None]:
+        from duco_server.infra.repos.alts import AltsRepository
+        from duco_server.workers.alts import AltAccountChecker
+
+        result = await AltAccountChecker(AltsRepository(database)).check_chain_account(
+            address,
+            username,
+        )
+        return result.is_mismatch, result.existing_username
+
+    try:
+        return _run_coroutine(lambda: _with_database(query))
+    except Exception:
+        logger.warning("acc_check(%s, %s) failed", address, username, exc_info=True)
+        return False, None
 
 
 def update_last_ip_use(ip_addr: str) -> None:
@@ -257,15 +342,43 @@ def send_ban_email(username: str) -> bool:
 
 
 def protocol_ban(username: str, reason: str = "None") -> None:
-    """Report a legacy protocol ban request."""
-    del username, reason
-    _warn_disabled("protocol_ban")
+    """Ban an account through PostgreSQL using the legacy hook name."""
+
+    async def action(database: Database) -> bool:
+        from duco_server.infra.repos.users import UserRepository
+
+        return await UserRepository(database).set_ban(
+            username,
+            banned=True,
+            reason=reason if reason and reason != "None" else "Legacy ban",
+            actor="legacy-protocol",
+        )
+
+    try:
+        if not _run_coroutine(lambda: _with_database(action)):
+            logger.warning("protocol_ban(%s): user not found", username)
+    except Exception:
+        logger.warning("protocol_ban(%s) failed", username, exc_info=True)
 
 
 def protocol_unban(username: str) -> None:
-    """Report a legacy protocol unban request."""
-    del username
-    _warn_disabled("protocol_unban")
+    """Unban an account through PostgreSQL using the legacy hook name."""
+
+    async def action(database: Database) -> bool:
+        from duco_server.infra.repos.users import UserRepository
+
+        return await UserRepository(database).set_ban(
+            username,
+            banned=False,
+            reason="None",
+            actor="legacy-protocol",
+        )
+
+    try:
+        if not _run_coroutine(lambda: _with_database(action)):
+            logger.warning("protocol_unban(%s): user not found", username)
+    except Exception:
+        logger.warning("protocol_unban(%s) failed", username, exc_info=True)
 
 
 def protocol_loved_verified_mail(username: str, admin: str) -> bool:

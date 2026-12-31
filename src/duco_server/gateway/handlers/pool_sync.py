@@ -14,6 +14,7 @@ from duco_server.gateway.protocol import (
     PoolLoginAddCommand,
     PoolLoginCommand,
     PoolLoginRemoveCommand,
+    PoolLogoutCommand,
     PoolSyncCommand,
 )
 from duco_server.infra.repos.pools import PoolRegistrationOutcome, PoolsRepository
@@ -35,6 +36,7 @@ POOL_SYNC_NO_POOL_RESPONSE: Final = "No PoolID provided"
 POOL_AUTH_FAILED_RESPONSE: Final = "NO,Password Incorrect"
 POOL_MANAGEMENT_DISABLED_RESPONSE: Final = "NO,Pool management disabled"
 POOL_INVALID_SIGNATURE_RESPONSE: Final = "NO,Invalid signature"
+POOL_LOGOUT_OK_RESPONSE: Final = "LogoutOK"
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,12 +56,14 @@ class PoolHandler:
         pools: PoolsRepository,
         pool_password: SecretStr | None = None,
         hmac_secret: SecretStr | None = None,
+        require_hmac_signature: bool = False,
         settlement: PoolSettlementService | None = None,
         metrics: Metrics | None = None,
     ) -> None:
         self._pools = pools
         self._pool_password = pool_password
         self._hmac_secret = hmac_secret
+        self._require_hmac_signature = require_hmac_signature
         self._settlement = settlement
         self._metrics = metrics
 
@@ -111,6 +115,13 @@ class PoolHandler:
                 logger.exception("pool settlement failed for %s", pool_identifier)
         return POOL_SYNC_OK_RESPONSE
 
+    async def handle_logout(self, command: PoolLogoutCommand) -> str:
+        """Mark the pool offline and return the legacy LogoutOK response."""
+        logged_out = await self._pools.logout_pool(command.identifier)
+        if not logged_out:
+            return POOL_IDENTIFIER_NOT_FOUND_RESPONSE
+        return POOL_LOGOUT_OK_RESPONSE
+
     async def handle_add(self, command: PoolLoginAddCommand) -> str:
         """Register a new pool after verifying the shared management secret."""
         error = self._management_error(command.password)
@@ -148,6 +159,8 @@ class PoolHandler:
             mode="json",
         )
         signature = getattr(payload, "signature", None)
+        if signature is None:
+            return not self._require_hmac_signature
         return verify_pool_signature(
             unsigned,
             signature if isinstance(signature, str) else None,

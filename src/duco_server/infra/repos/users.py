@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
 
@@ -33,6 +34,28 @@ class BalanceExportRow:
 
     username: str
     balance: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyUserRow:
+    """Row materialized into the legacy `crypto_database.db :: Users` table."""
+
+    username: str
+    password: str = field(repr=False)
+    email: str | None
+    balance: Decimal
+    created_at: datetime
+    rig_verified: bool
+    rig_verified_at: datetime | None
+    rig_verified_by: str | None
+    miner_password: int | None
+    stake: int
+    warnings: int
+    trustscore: int
+    reg_country: str
+    ban_reason: str
+    ban: int
+    max_miners: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +160,58 @@ class UserRepository:
             )
         return bool(exists)
 
+    async def email_exists(self, email: str) -> bool:
+        """Return whether any account uses an email address (case-insensitive)."""
+        async with self._database.acquire() as connection:
+            exists = await connection.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM users WHERE lower(email) = lower($1))",
+                email,
+            )
+        return bool(exists)
+
+    async def get_warnings(self, username: str) -> int:
+        """Return a user's warning count, or 0 for unknown accounts."""
+        async with self._database.acquire() as connection:
+            value = await connection.fetchval(
+                "SELECT warnings FROM users WHERE username = $1",
+                username,
+            )
+        return 0 if value is None else int(value)
+
+    async def set_rig_verified(
+        self,
+        username: str,
+        *,
+        verified: bool,
+        actor: str,
+    ) -> bool:
+        """Update rig verification metadata and append an audit entry atomically."""
+        actor_value = _validate_audit_actor(actor)
+        action = "verify" if verified else "unverify"
+        details = json.dumps({"verified": verified}, sort_keys=True)
+        async with self._database.transaction() as connection:
+            updated = await connection.fetchval(
+                "UPDATE users "
+                "SET rig_verified = $1, rig_verified_at = now(), "
+                "rig_verified_by = $2, version = version + 1 "
+                "WHERE username = $3 "
+                "RETURNING username",
+                verified,
+                actor_value,
+                username,
+            )
+            if updated is None:
+                return False
+            await connection.execute(
+                "INSERT INTO audit_log (actor, action, target, details) "
+                "VALUES ($1, $2, $3, $4::jsonb)",
+                actor_value,
+                action,
+                username,
+                details,
+            )
+        return True
+
     async def get_email(self, username: str) -> str | None:
         """Fetch a user's email address, returning None when missing or unset."""
         async with self._database.acquire() as connection:
@@ -171,6 +246,41 @@ class UserRepository:
             BalanceExportRow(
                 username=str(row["username"]),
                 balance=Decimal(str(row["balance"])),
+            )
+            for row in rows
+        )
+
+    async def list_for_legacy_read_model(self) -> tuple[LegacyUserRow, ...]:
+        """Return all accounts in legacy `Users` column shape."""
+        async with self._database.acquire() as connection:
+            rows = await connection.fetch(
+                "SELECT username, password_hash, email, balance, created_at, "
+                "rig_verified, rig_verified_at, rig_verified_by, miner_password, "
+                "stake, warnings, trustscore, reg_country, ban_reason, ban, max_miners "
+                "FROM users ORDER BY username"
+            )
+        return tuple(
+            LegacyUserRow(
+                username=str(row["username"]),
+                password=str(row["password_hash"]),
+                email=None if row["email"] is None else str(row["email"]),
+                balance=Decimal(str(row["balance"])),
+                created_at=row["created_at"],
+                rig_verified=bool(row["rig_verified"]),
+                rig_verified_at=row["rig_verified_at"],
+                rig_verified_by=(
+                    None if row["rig_verified_by"] is None else str(row["rig_verified_by"])
+                ),
+                miner_password=(
+                    None if row["miner_password"] is None else int(row["miner_password"])
+                ),
+                stake=int(row["stake"]),
+                warnings=int(row["warnings"]),
+                trustscore=int(row["trustscore"]),
+                reg_country=str(row["reg_country"]),
+                ban_reason=str(row["ban_reason"]),
+                ban=int(row["ban"]),
+                max_miners=int(row["max_miners"]),
             )
             for row in rows
         )

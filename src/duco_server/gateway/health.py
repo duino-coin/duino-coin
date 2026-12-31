@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import Final
+from urllib.parse import parse_qs, urlsplit
 
 from redis.asyncio import Redis as AsyncRedis
 
@@ -17,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 MAX_REQUEST_LINE_BYTES: Final = 8192
 MAX_HEADER_BYTES: Final = 16384
+MAX_REQUEST_BODY_BYTES: Final = 8 * 1024 * 1024
 REQUEST_TIMEOUT_SECONDS: Final = 5.0
 
 _STATUS_REASONS: Final = {
@@ -24,8 +27,33 @@ _STATUS_REASONS: Final = {
     400: "Bad Request",
     404: "Not Found",
     405: "Method Not Allowed",
+    413: "Payload Too Large",
+    500: "Internal Server Error",
     503: "Service Unavailable",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class HttpRequest:
+    """Parsed minimal HTTP request passed to optional API handlers."""
+
+    method: str
+    path: str
+    query: dict[str, str]
+    headers: dict[str, str]
+    body: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class HttpResponse:
+    """Response returned by an optional HTTP API handler."""
+
+    status: int
+    body: bytes
+    content_type: str = "application/json; charset=utf-8"
+
+
+ExtraHttpHandler = Callable[[HttpRequest], Awaitable[HttpResponse | None]]
 
 
 class HealthServer:
@@ -38,6 +66,7 @@ class HealthServer:
         port: int = 8080,
         ready_check: Callable[[], Awaitable[bool]],
         metrics: Metrics | None = None,
+        extra_handler: ExtraHttpHandler | None = None,
     ) -> None:
         if (
             not host
@@ -51,6 +80,7 @@ class HealthServer:
         self._port = port
         self._ready_check = ready_check
         self._metrics = metrics
+        self._extra_handler = extra_handler
         self._server: asyncio.AbstractServer | None = None
 
     @property
@@ -109,6 +139,7 @@ class HealthServer:
         if not line:
             return _response(400, "bad request\n")
         total_bytes = len(line)
+        headers: dict[str, str] = {}
         while True:
             header = await asyncio.wait_for(
                 reader.readline(),
@@ -119,13 +150,65 @@ class HealthServer:
             total_bytes += len(header)
             if total_bytes > MAX_HEADER_BYTES:
                 return _response(400, "bad request\n")
+            text = header.decode("latin-1").strip()
+            if ":" in text:
+                name, _, value = text.partition(":")
+                headers[name.strip().lower()] = value.strip()
         try:
             method, target, version = line.decode("latin-1").strip().split(" ", 2)
         except ValueError:
             return _response(400, "bad request\n")
         if version not in ("HTTP/1.0", "HTTP/1.1"):
             return _response(400, "bad request\n")
-        path = target.split("?", 1)[0]
+        split_target = urlsplit(target)
+        path = split_target.path
+        query = {
+            key: values[-1]
+            for key, values in parse_qs(split_target.query, keep_blank_values=True).items()
+            if values
+        }
+        body = b""
+        if "content-length" in headers:
+            try:
+                content_length = int(headers["content-length"])
+            except ValueError:
+                return _response(400, "bad request\n")
+            if content_length < 0:
+                return _response(400, "bad request\n")
+            if content_length > MAX_REQUEST_BODY_BYTES:
+                return _response(413, "payload too large\n")
+            if content_length:
+                try:
+                    body = await asyncio.wait_for(
+                        reader.readexactly(content_length),
+                        timeout=REQUEST_TIMEOUT_SECONDS,
+                    )
+                except (TimeoutError, asyncio.IncompleteReadError):
+                    return _response(400, "bad request\n")
+        if self._extra_handler is not None:
+            try:
+                extra_response = await self._extra_handler(
+                    HttpRequest(
+                        method=method,
+                        path=path,
+                        query=query,
+                        headers=headers,
+                        body=body,
+                    )
+                )
+            except Exception:
+                logger.exception("http api handler failed")
+                extra_response = HttpResponse(
+                    status=500,
+                    body=b'{"success": false, "message": "Internal server error"}',
+                )
+            if extra_response is not None:
+                return _raw_response(
+                    extra_response.status,
+                    extra_response.body,
+                    content_type=extra_response.content_type,
+                    head_only=method == "HEAD",
+                )
         if method not in ("GET", "HEAD"):
             return _response(
                 405,

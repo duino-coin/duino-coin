@@ -21,20 +21,28 @@ import psutil
 
 from duco_server.config import get_admin_settings
 from duco_server.infra.db import Database
+from duco_server.infra.repos.alts import AltsRepository, LegacyAltAccountRow
 from duco_server.infra.repos.blocks import (
     BlockExportRow,
     BlocksRepository,
     ChainState,
 )
+from duco_server.infra.repos.legacy_read_models import (
+    GiftCardRow,
+    LegacyReadModelRepository,
+    LimitRow,
+    NetworkStatRow,
+)
 from duco_server.infra.repos.miner_sessions import MinerSessionRepository, MinerSnapshot
 from duco_server.infra.repos.pools import PoolExportRow, PoolsRepository
-from duco_server.infra.repos.prices import PriceRepository
+from duco_server.infra.repos.prices import PriceHistoryRow, PriceRepository
 from duco_server.infra.repos.transactions import (
     TransactionExportRow,
     TransactionRepository,
 )
 from duco_server.infra.repos.users import (
     BalanceExportRow,
+    LegacyUserRow,
     UserApiStats,
     UserRepository,
 )
@@ -394,17 +402,18 @@ def build_api_json(
     price_payload = build_prices_json(prices)
     banned_set = set(banned)
     distribution: dict[str, int] = {key: 0 for key in MINER_DISTRIBUTION_KEYS}
-    total_hashrate = 0.0
     ducos1_hashrate = 0.0
     xxhash_hashrate = 0.0
+    fast_miners_hashrate = 0.0
     net_wattage = 0.0
     active_miners = 0
     for miner in miners:
-        if miner.username in banned_set or miner.hashrate > 10_000_000:
+        if miner.username in banned_set:
             continue
         active_miners += 1
-        total_hashrate += miner.hashrate
-        if (miner.algorithm or "").upper() == "DUCO-S1":
+        if miner.hashrate > 30_000_000:
+            fast_miners_hashrate += miner.hashrate
+        elif (miner.algorithm or "").upper() == "DUCO-S1":
             ducos1_hashrate += miner.hashrate
         else:
             xxhash_hashrate += miner.hashrate
@@ -424,11 +433,11 @@ def build_api_json(
         "Last update": aware_now.strftime("%d/%m/%Y %H:%M:%S (UTC)"),
         "Last sync": int(aware_now.timestamp()),
         "Net energy usage": _scientific_prefix("W", net_wattage, 2),
-        "Pool hashrate": _scientific_prefix("H/s", total_hashrate, 2),
+        "Pool hashrate": _scientific_prefix("H/s", ducos1_hashrate, 3, giga=True),
         "DUCO-S1 hashrate": _scientific_prefix(
             "H/s",
             ducos1_hashrate,
-            1,
+            3,
             giga=True,
         ),
         "XXHASH hashrate": _scientific_prefix(
@@ -439,8 +448,8 @@ def build_api_json(
         ),
         "Fast miners hashrate": _scientific_prefix(
             "H/s",
-            0.0,
-            1,
+            fast_miners_hashrate,
+            3,
             giga=True,
         ),
         "Duco price": price_payload["max"],
@@ -463,6 +472,205 @@ def build_api_json(
         "Miner distribution": distribution,
         "Top 10 richest miners": leaders,
     }
+
+
+def _legacy_rig_value(row: LegacyUserRow) -> str:
+    if row.rig_verified:
+        timestamp = row.rig_verified_at.timestamp() if row.rig_verified_at else 0
+        return f"yes@{timestamp}@{row.rig_verified_by or 'admin'}"
+    if row.rig_verified_at is not None or row.rig_verified_by is not None:
+        timestamp = row.rig_verified_at.timestamp() if row.rig_verified_at else 0
+        return f"no@{timestamp}@{row.rig_verified_by or 'admin'}"
+    return "No"
+
+
+def _legacy_created(value: datetime) -> str:
+    aware = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    return aware.strftime("%d/%m/%Y %H:%M:%S")
+
+
+def _legacy_epoch(value: datetime | None) -> int | None:
+    if value is None:
+        return None
+    aware = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    return int(aware.timestamp())
+
+
+def write_legacy_users_db(path: Path, rows: Sequence[LegacyUserRow]) -> int:
+    """Materialize legacy `config/crypto_database.db :: Users` for app.py."""
+    with _write_transaction(path) as connection:
+        connection.execute("DROP TABLE IF EXISTS Users")
+        connection.execute(
+            "CREATE TABLE Users ("
+            "username TEXT, password TEXT, email TEXT, balance REAL, created TEXT, "
+            "rig_verified TEXT, miner_password INTEGER, stake INTEGER, warnings INTEGER, "
+            "trustscore INTEGER, reg_country TEXT, ban_reason TEXT, ban INTEGER, "
+            "max_miners INTEGER)"
+        )
+        connection.executemany(
+            "INSERT INTO Users (username, password, email, balance, created, "
+            "rig_verified, miner_password, stake, warnings, trustscore, reg_country, "
+            "ban_reason, ban, max_miners) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    row.username,
+                    row.password,
+                    row.email,
+                    float(row.balance),
+                    _legacy_created(row.created_at),
+                    _legacy_rig_value(row),
+                    row.miner_password,
+                    row.stake,
+                    row.warnings,
+                    row.trustscore,
+                    row.reg_country,
+                    row.ban_reason,
+                    row.ban,
+                    row.max_miners,
+                )
+                for row in rows
+            ],
+        )
+    return len(rows)
+
+
+def write_gift_cards_db(path: Path, rows: Sequence[GiftCardRow]) -> int:
+    """Materialize legacy `config/gift_cards.db :: Cards`."""
+    with _write_transaction(path) as connection:
+        connection.execute("DROP TABLE IF EXISTS Cards")
+        connection.execute(
+            "CREATE TABLE Cards (timestamp REAL, username TEXT, value REAL, key TEXT UNIQUE)"
+        )
+        connection.executemany(
+            "INSERT INTO Cards (timestamp, username, value, key) VALUES (?, ?, ?, ?)",
+            [
+                (
+                    _legacy_epoch(row.ts),
+                    row.username,
+                    float(row.value),
+                    row.key,
+                )
+                for row in rows
+            ],
+        )
+    return len(rows)
+
+
+def write_limits_db(path: Path, rows: Sequence[LimitRow]) -> int:
+    """Materialize legacy `config/limits.db :: Limits`."""
+    with _write_transaction(path) as connection:
+        connection.execute("DROP TABLE IF EXISTS Limits")
+        connection.execute("CREATE TABLE Limits (username TEXT, exlimit REAL, last REAL)")
+        connection.executemany(
+            "INSERT INTO Limits (username, exlimit, last) VALUES (?, ?, ?)",
+            [
+                (
+                    row.username,
+                    row.exlimit,
+                    _legacy_epoch(row.last),
+                )
+                for row in rows
+            ],
+        )
+    return len(rows)
+
+
+def write_alt_accounts_db(
+    path: Path,
+    alt_rows: Sequence[LegacyAltAccountRow],
+    chain_rows: Sequence[tuple[str, str]],
+) -> int:
+    """Materialize legacy `config/alt_accounts.db` tables."""
+    with _write_transaction(path) as connection:
+        connection.execute("DROP TABLE IF EXISTS alt_accounts")
+        connection.execute(
+            "CREATE TABLE alt_accounts (ip_addr TEXT UNIQUE, usernames TEXT, "
+            "change INTEGER DEFAULT 1718727556)"
+        )
+        connection.execute("DROP TABLE IF EXISTS chain_accounts")
+        connection.execute("CREATE TABLE chain_accounts (address TEXT, username TEXT)")
+        connection.executemany(
+            "INSERT INTO alt_accounts (ip_addr, usernames, change) VALUES (?, ?, ?)",
+            [
+                (
+                    row.ip_addr,
+                    row.usernames,
+                    _legacy_epoch(row.changed_at) or 1718727556,
+                )
+                for row in alt_rows
+            ],
+        )
+        connection.executemany(
+            "INSERT INTO chain_accounts (address, username) VALUES (?, ?)",
+            list(chain_rows),
+        )
+    return len(alt_rows) + len(chain_rows)
+
+
+def write_prices_db(path: Path, rows: Sequence[PriceHistoryRow]) -> int:
+    """Materialize legacy `charts/prices.db` with one table per asset."""
+    grouped: dict[str, list[PriceHistoryRow]] = {}
+    for row in rows:
+        if not row.asset or not all(char.isalnum() or char == "_" for char in row.asset):
+            logger.warning("skipping invalid price asset %r", row.asset)
+            continue
+        grouped.setdefault(row.asset, []).append(row)
+    with _write_transaction(path) as connection:
+        existing = [
+            str(item[0])
+            for item in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'prices_%'"
+            )
+        ]
+        for table_name in existing:
+            if all(char.isalnum() or char == "_" for char in table_name):
+                connection.execute(f'DROP TABLE IF EXISTS "{table_name}"')
+        for asset, asset_rows in grouped.items():
+            connection.execute(
+                f'CREATE TABLE "prices_{asset}" '
+                '("day_unix" INT UNIQUE, "day" TEXT UNIQUE, "price" REAL)'
+            )
+            connection.executemany(
+                f'INSERT INTO "prices_{asset}" (day_unix, day, price) '  # noqa: S608
+                "VALUES (?, ?, ?)",
+                [
+                    (
+                        row.day_unix,
+                        row.day.strftime("%Y-%m-%d")
+                        if hasattr(row.day, "strftime")
+                        else str(row.day),
+                        float(row.price),
+                    )
+                    for row in asset_rows
+                ],
+            )
+    return sum(len(items) for items in grouped.values())
+
+
+def write_active_users_db(path: Path, rows: Sequence[NetworkStatRow]) -> int:
+    """Materialize legacy `charts/active_users.db :: data`."""
+    with _write_transaction(path) as connection:
+        connection.execute("DROP TABLE IF EXISTS data")
+        connection.execute(
+            "CREATE TABLE data (day_unix INTEGER UNIQUE, day TEXT UNIQUE, "
+            "registeredusers INTEGER, activeminers INTEGER, hashrate TEXT)"
+        )
+        connection.executemany(
+            "INSERT INTO data (day_unix, day, registeredusers, activeminers, hashrate) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [
+                (
+                    row.day_unix,
+                    row.day.strftime("%Y-%m-%d") if hasattr(row.day, "strftime") else str(row.day),
+                    row.registered_users,
+                    row.active_miners,
+                    row.hashrate,
+                )
+                for row in rows
+            ],
+        )
+    return len(rows)
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -541,6 +749,8 @@ class ExporterWorker:
     blocks: BlocksRepository
     users: UserRepository
     prices: PriceRepository
+    alts: AltsRepository
+    legacy: LegacyReadModelRepository
     output_dir: Path = Path("config")
     public_dir: Path = Path(".")
     jailed_file: Path = Path("config/jailed.txt")
@@ -567,6 +777,13 @@ class ExporterWorker:
             user_stats = await self.users.get_api_stats()
             chain_state = await self.blocks.get_chain_state()
             price_rows = await self.prices.latest_prices()
+            legacy_users = await self.users.list_for_legacy_read_model()
+            legacy_alts = await self.alts.list_legacy_alt_accounts()
+            legacy_chains = await self.alts.list_chain_accounts()
+            price_history = await self.prices.list_history()
+            gift_cards = await self.legacy.list_gift_cards()
+            limits = await self.legacy.list_limits()
+            network_stats = await self.legacy.list_network_stats()
             jailed_rows = await asyncio.to_thread(read_jailed_usernames, self.jailed_file)
             system_stats = await asyncio.to_thread(read_system_stats)
             current_difficulty = await asyncio.to_thread(
@@ -596,6 +813,38 @@ class ExporterWorker:
                 write_pools_db,
                 directory / POOLS_FILENAME,
                 pool_rows,
+            )
+            await asyncio.to_thread(
+                write_legacy_users_db,
+                directory / "crypto_database.db",
+                legacy_users,
+            )
+            await asyncio.to_thread(
+                write_gift_cards_db,
+                directory / "gift_cards.db",
+                gift_cards,
+            )
+            await asyncio.to_thread(
+                write_limits_db,
+                directory / "limits.db",
+                limits,
+            )
+            await asyncio.to_thread(
+                write_alt_accounts_db,
+                directory / "alt_accounts.db",
+                legacy_alts,
+                legacy_chains,
+            )
+            charts_dir = public / "charts"
+            await asyncio.to_thread(
+                write_prices_db,
+                charts_dir / "prices.db",
+                price_history,
+            )
+            await asyncio.to_thread(
+                write_active_users_db,
+                charts_dir / "active_users.db",
+                network_stats,
             )
             await asyncio.to_thread(
                 write_json_atomic,
@@ -750,6 +999,8 @@ async def run_exporter_worker(args: argparse.Namespace) -> int:
             blocks=BlocksRepository(database),
             users=UserRepository(database),
             prices=PriceRepository(database),
+            alts=AltsRepository(database),
+            legacy=LegacyReadModelRepository(database),
             output_dir=args.output_dir,
             public_dir=args.public_dir,
             jailed_file=args.jailed_file,

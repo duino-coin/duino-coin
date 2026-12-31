@@ -192,6 +192,17 @@ async def test_task_functions_delegate_to_workers(
         async def run_once(self) -> object:
             return "backup"
 
+    class FakeBackupRestoreWorker:
+        def __init__(self, **kwargs: Any) -> None:
+            calls.append(("backup_init", kwargs))
+
+        async def run_once(self) -> object:
+            return "backup"
+
+        async def verify_restore(self) -> object:
+            calls.append(("backup_restore", None))
+            return "restored"
+
     class FakeAltChecker:
         def __init__(self, repository: object) -> None:
             calls.append(("alt_init", repository))
@@ -207,7 +218,12 @@ async def test_task_functions_delegate_to_workers(
     monkeypatch.setattr(tasks, "ExporterWorker", FakeExporterWorker)
     monkeypatch.setattr(tasks, "Mailer", FakeMailer)
     monkeypatch.setattr(tasks, "PromoWorker", FakePromoWorker)
-    monkeypatch.setattr(tasks, "BackupWorker", FakeBackupWorker)
+
+    def fake_backup_worker(**kwargs: Any) -> object:
+        calls.append(("backup_init", kwargs))
+        return FakeBackupRestoreWorker(**kwargs)
+
+    monkeypatch.setattr(tasks, "BackupWorker", fake_backup_worker)
     monkeypatch.setattr(tasks, "AltAccountChecker", FakeAltChecker)
     monkeypatch.setattr(
         tasks,
@@ -220,6 +236,7 @@ async def test_task_functions_delegate_to_workers(
     assert await tasks.run_exporter_task(ctx) == "exported"
     assert await tasks.run_promo_task(ctx) == "promo"
     assert await tasks.run_backup_task(ctx) == "backup"
+    assert await tasks.run_backup_restore_check_task(ctx) == "restored"
     assert await tasks.run_alt_ip_check_task(ctx, "192.0.2.10", "alice") == (
         "ip",
         "192.0.2.10",
@@ -241,7 +258,7 @@ async def test_task_functions_delegate_to_workers(
     exporter_kwargs = dict(calls)["exporter_init"]
     assert exporter_kwargs["output_dir"].as_posix() == "config"
     assert exporter_kwargs["public_dir"].as_posix() == "."
-    assert exporter_kwargs["server_version"] == "2.0.0"
+    assert exporter_kwargs["server_version"] == "4.0"
 
 
 def test_worker_settings_registers_functions_and_cron_jobs() -> None:

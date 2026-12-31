@@ -18,6 +18,7 @@ from duco_server.gateway.protocol import (
     PoolLoginCommand,
     PoolLoginPayload,
     PoolLoginRemoveCommand,
+    PoolLogoutCommand,
     PoolSyncCommand,
     PoolSyncPayload,
     ProtocolError,
@@ -41,6 +42,19 @@ from duco_server.gateway.protocol import (
 )
 def test_simple_commands(raw: bytes | str, expected: object) -> None:
     assert parse_line(raw) == expected
+
+
+def test_parse_pool_logout_and_string_login_version() -> None:
+    assert parse_line("PoolLogout,rsnode") == PoolLogoutCommand(identifier="rsnode")
+    login = parse_line(
+        'PoolLogin,{"host":"1.2.3.4","port":6000,"version":"0.3",'
+        '"identifier":"rsnode","name":"rs-node-1"}'
+    )
+    assert isinstance(login, PoolLoginCommand)
+    assert login.payload.version == 0.3
+
+    with pytest.raises(ProtocolError):
+        parse_line("PoolLogout,bad id")
 
 
 def test_login_command_hides_password_from_repr() -> None:
@@ -188,7 +202,7 @@ def test_multibyte_line_size_counts_bytes() -> None:
         ("VER,", ProtocolErrorCode.EMPTY_FIELD),
         ("PING,,", ProtocolErrorCode.EMPTY_FIELD),
         ("logi,alice,secret", ProtocolErrorCode.UNKNOWN_COMMAND),
-        ("PoolLogout,pool-1", ProtocolErrorCode.UNKNOWN_COMMAND),
+        ("PoolUnknown,pool-1", ProtocolErrorCode.UNKNOWN_COMMAND),
         ("VER,1", ProtocolErrorCode.INVALID_ARGUMENTS),
         ("PING,1", ProtocolErrorCode.INVALID_ARGUMENTS),
         ("MOTD,1", ProtocolErrorCode.INVALID_ARGUMENTS),

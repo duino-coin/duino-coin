@@ -9,6 +9,7 @@ from duco_server.domain.pools import (
     validate_pool_identifier,
 )
 from duco_server.gateway.sessions import SessionStore
+from duco_server.infra.moderation_lists import ModerationFiles
 from duco_server.infra.repos.pools import (
     PoolRegistrationOutcome,
     PoolsRepository,
@@ -42,10 +43,12 @@ class AdminService:
         users: UserRepository,
         pools: PoolsRepository,
         sessions: SessionStore,
+        moderation: ModerationFiles | None = None,
     ) -> None:
         self._users = users
         self._pools = pools
         self._sessions = sessions
+        self._moderation = moderation or ModerationFiles()
 
     async def get_account(self, username: str) -> AccountOverview | None:
         """Load an account and its live indexed session count."""
@@ -129,6 +132,42 @@ class AdminService:
         """Validate and delete a pool from the live pool list."""
         validated = validate_pool_identifier(identifier)
         return await self._pools.remove_pool(validated)
+
+    async def verify_account(self, username: str, *, actor: str = "admin-tui") -> bool:
+        """Mark a user's rig as verified in PostgreSQL."""
+        validated = validate_username(username)
+        return await self._users.set_rig_verified(
+            validated,
+            verified=True,
+            actor=actor,
+        )
+
+    async def unverify_account(self, username: str, *, actor: str = "admin-tui") -> bool:
+        """Clear a user's rig verification in PostgreSQL."""
+        validated = validate_username(username)
+        return await self._users.set_rig_verified(
+            validated,
+            verified=False,
+            actor=actor,
+        )
+
+    def add_jailed(self, username: str) -> bool:
+        return self._moderation.add_jailed(username)
+
+    def remove_jailed(self, username: str) -> bool:
+        return self._moderation.remove_jailed(username)
+
+    def add_whitelisted_ip(self, ip: str) -> bool:
+        return self._moderation.add_whitelisted_ip(ip)
+
+    def remove_whitelisted_ip(self, ip: str) -> bool:
+        return self._moderation.remove_whitelisted_ip(ip)
+
+    def add_whitelisted_username(self, username: str) -> bool:
+        return self._moderation.add_whitelisted_username(username)
+
+    def remove_whitelisted_username(self, username: str) -> bool:
+        return self._moderation.remove_whitelisted_username(username)
 
 
 def format_amount(value: Decimal) -> str:

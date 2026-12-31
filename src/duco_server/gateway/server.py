@@ -24,12 +24,14 @@ from duco_server.gateway.protocol import (
     Command,
     DisconnectCommand,
     JobCommand,
+    LegacyWebCommand,
     LoginCommand,
     MotdCommand,
     PingCommand,
     PoolLoginAddCommand,
     PoolLoginCommand,
     PoolLoginRemoveCommand,
+    PoolLogoutCommand,
     PoolSyncCommand,
     ProtocolError,
     RegisterCommand,
@@ -63,6 +65,7 @@ _COMMAND_METRIC_NAMES: Final = {
     UserExistsCommand: "UEXI",
     TransactionsCommand: "GTXL",
     PoolLoginCommand: "PoolLogin",
+    PoolLogoutCommand: "PoolLogout",
     PoolSyncCommand: "PoolSync",
     PoolLoginAddCommand: "PoolLoginAdd",
     PoolLoginRemoveCommand: "PoolLoginRemove",
@@ -71,6 +74,7 @@ _COMMAND_METRIC_NAMES: Final = {
     MotdCommand: "MOTD",
     JobCommand: "JOB",
     DisconnectCommand: "DISC",
+    LegacyWebCommand: "LEGACY",
 }
 
 
@@ -101,6 +105,7 @@ class GatewayServer:
         command_timeout: float = DEFAULT_COMMAND_TIMEOUT_SECONDS,
         metrics: Metrics | None = None,
         ssl_context: ssl.SSLContext | None = None,
+        greeting: str | None = None,
     ) -> None:
         if not 0 <= port <= 65535:
             raise ValueError("port must be between 0 and 65535")
@@ -108,6 +113,10 @@ class GatewayServer:
             raise ValueError("idle timeout must be positive")
         if command_timeout <= 0:
             raise ValueError("command timeout must be positive")
+        if greeting is not None and (
+            not greeting or any(ord(char) < 32 or ord(char) == 127 for char in greeting)
+        ):
+            raise ValueError("greeting must be a non-empty single line")
         self._auth = auth
         self._accounts = accounts
         self._balance = balance
@@ -122,6 +131,7 @@ class GatewayServer:
         self._command_timeout = command_timeout
         self._metrics = metrics
         self._ssl_context = ssl_context
+        self._greeting = greeting
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._writers: set[asyncio.StreamWriter] = set()
@@ -207,6 +217,11 @@ class GatewayServer:
         session_token: str | None = None
         pool_identifier: str | None = None
         try:
+            if self._greeting is not None and not await self._safe_write(
+                writer,
+                self._greeting,
+            ):
+                return
             while True:
                 try:
                     raw_line = await asyncio.wait_for(
@@ -337,6 +352,8 @@ class GatewayServer:
                 response=login_result.response,
                 new_pool_identifier=login_result.identifier,
             )
+        if isinstance(command, PoolLogoutCommand):
+            return _DispatchResult(response=await self._pools.handle_logout(command))
         if isinstance(command, PoolSyncCommand):
             return _DispatchResult(
                 response=await self._pools.handle_sync(
@@ -356,6 +373,14 @@ class GatewayServer:
             return _DispatchResult(response=self._misc.handle_motd())
         if isinstance(command, JobCommand):
             return _DispatchResult(response=UPDATE_MINER_RESPONSE)
+        if isinstance(command, LegacyWebCommand):
+            if command.name in {"WRAP", "UNWRAP"}:
+                if session_token is None:
+                    return _DispatchResult(response="NO,Not logged in")
+                if command.name == "WRAP":
+                    return _DispatchResult(response="NO,Use the web wallet")
+                return _DispatchResult(response="NO,Wrapper is disabled")
+            return _DispatchResult(response="Not allowed")
         if isinstance(command, DisconnectCommand):
             disconnect_result = await self._auth.handle_disconnect(
                 command,

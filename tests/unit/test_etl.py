@@ -16,6 +16,7 @@ from duco_server.workers.etl import (
     _parse_ip,
     _parse_miner_password,
     parse_rig_verified,
+    sync_legacy_files,
 )
 
 
@@ -305,6 +306,29 @@ def test_etl_pure_parsers() -> None:
     assert _parse_miner_password(base64.b64encode(b"1234")) == 1234
     assert _parse_miner_password(42) == 42
     assert _parse_miner_password(base64.b64encode(b"password")) is None
+
+
+def test_sync_legacy_files_copies_and_validates_moderation_files(tmp_path: Path) -> None:
+    legacy = tmp_path / "legacy"
+    config = legacy / "config"
+    (config / "notices").mkdir(parents=True)
+    (config / "banned.txt").write_text("alice\n", encoding="utf-8")
+    (config / "jailed.txt").write_text("chair\n", encoding="utf-8")
+    (config / "whitelisted.txt").write_text("127.0.0.1\n", encoding="utf-8")
+    (config / "whitelistedUsernames.txt").write_text("alice\n", encoding="utf-8")
+    (config / "notices" / "ok.json").write_text('["x"]', encoding="utf-8")
+    (config / "notices" / "bad.json").write_text("{bad", encoding="utf-8")
+    legacy_dir = legacy
+    target = tmp_path / "published"
+
+    report = sync_legacy_files(legacy_dir, target)
+
+    assert report.read == 6
+    assert report.written == 5
+    assert report.skipped == 1
+    assert (target / "config" / "banned.txt").read_text(encoding="utf-8") == "alice\n"
+    assert (target / "config" / "notices" / "ok.json").read_text(encoding="utf-8") == '["x"]'
+    assert not (target / "config" / "notices" / "bad.json").exists()
 
 
 async def test_legacy_etl_imports_all_tables_and_reports_skips(tmp_path: Path) -> None:

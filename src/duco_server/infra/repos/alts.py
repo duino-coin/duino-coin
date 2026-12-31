@@ -1,10 +1,21 @@
 """Alt accounts and chain accounts repository."""
 
+from dataclasses import dataclass
+from datetime import datetime
 from ipaddress import IPv4Address, IPv6Address, ip_address
 
 from duco_server.infra.db import Database
 
 IPAddress = IPv4Address | IPv6Address
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyAltAccountRow:
+    """Aggregated legacy `alt_accounts.db :: alt_accounts` row."""
+
+    ip_addr: str
+    usernames: str
+    changed_at: datetime | None
 
 
 class AltsRepository:
@@ -37,6 +48,46 @@ class AltsRepository:
                 username,
             )
         return inserted is not None
+
+    async def list_legacy_alt_accounts(self) -> tuple[LegacyAltAccountRow, ...]:
+        """Aggregate normalized rows back into legacy CSV-usernames rows."""
+        async with self._database.acquire() as connection:
+            rows = await connection.fetch(
+                "SELECT ip_addr::text AS ip_addr, "
+                "string_agg(username, ',' ORDER BY position, username) AS usernames, "
+                "MAX(changed_at) AS changed_at "
+                "FROM alt_accounts "
+                "GROUP BY ip_addr "
+                "ORDER BY ip_addr"
+            )
+        return tuple(
+            LegacyAltAccountRow(
+                ip_addr=str(row["ip_addr"]),
+                usernames=str(row["usernames"]),
+                changed_at=row["changed_at"],
+            )
+            for row in rows
+        )
+
+    async def list_ips_for_username(self, username: str) -> tuple[str, ...]:
+        """Return all IPs associated with a username."""
+        async with self._database.acquire() as connection:
+            rows = await connection.fetch(
+                "SELECT ip_addr::text AS ip_addr "
+                "FROM alt_accounts "
+                "WHERE username = $1 "
+                "ORDER BY ip_addr",
+                username,
+            )
+        return tuple(str(row["ip_addr"]) for row in rows)
+
+    async def list_chain_accounts(self) -> tuple[tuple[str, str], ...]:
+        """Return all chain-account bindings ordered by address."""
+        async with self._database.acquire() as connection:
+            rows = await connection.fetch(
+                "SELECT address, username FROM chain_accounts ORDER BY address"
+            )
+        return tuple((str(row["address"]), str(row["username"])) for row in rows)
 
     async def get_chain_account(self, address: str) -> str | None:
         """Return the username bound to a chain address, or None if unbound."""

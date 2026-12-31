@@ -67,7 +67,7 @@ class Settings(BaseSettings):
     hmac_secret: SecretStr
     pool_password: SecretStr | None = None
     admin_password: SecretStr | None = None
-    server_ver: str = "2.0.0"
+    server_ver: str = "4.0"
     ports: str = "2806-2815"
     health_host: str = "127.0.0.1"
     health_port: int | None = None
@@ -78,6 +78,8 @@ class Settings(BaseSettings):
     pool_tls_certfile: str | None = None
     pool_tls_keyfile: str | None = None
     pool_tls_cafile: str | None = None
+    pool_require_hmac: bool = False
+    pool_curve_file: str = "config/curve.json"
     log_level: str = "INFO"
     smtp_host: str | None = None
     smtp_port: int = 587
@@ -138,6 +140,7 @@ class Settings(BaseSettings):
         "pool_tls_certfile",
         "pool_tls_keyfile",
         "pool_tls_cafile",
+        "pool_curve_file",
     )
     @classmethod
     def _tls_paths_are_valid(cls, value: str | None) -> str | None:
@@ -176,7 +179,7 @@ class AdminSettings(BaseSettings):
     database_url: str
     redis_url: str
     tronscan_api_key: SecretStr | None = None
-    server_ver: str = "2.0.0"
+    server_ver: str = "4.0"
     pool_rewards_file: str = "config/poolrewards.json"
     exporter_output_dir: str = "config"
     exporter_public_dir: str = "."

@@ -42,8 +42,13 @@ _COMMANDS: Final = frozenset(
         "CHGP",
         "PoolSync",
         "PoolLogin",
+        "PoolLogout",
         "PoolLoginAdd",
         "PoolLoginRemove",
+        "WRAP",
+        "UNWRAP",
+        "Queue",
+        "TxQueue",
     }
 )
 
@@ -221,6 +226,20 @@ class PoolLoginCommand:
 
 
 @dataclass(frozen=True, slots=True)
+class LegacyWebCommand:
+    """Legacy web-wrapper or disallowed queue command."""
+
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class PoolLogoutCommand:
+    """Pool logout request identifying the pool to mark offline."""
+
+    identifier: str
+
+
+@dataclass(frozen=True, slots=True)
 class PoolLoginAddCommand:
     """Validated pool registration request with pool password."""
 
@@ -251,8 +270,10 @@ Command = (
     | ChangePasswordCommand
     | PoolSyncCommand
     | PoolLoginCommand
+    | PoolLogoutCommand
     | PoolLoginAddCommand
     | PoolLoginRemoveCommand
+    | LegacyWebCommand
 )
 
 
@@ -271,6 +292,8 @@ def parse_line(raw_line: bytes | str) -> Command:
 
     if command_name.startswith("Pool"):
         return _parse_pool_command(command_name, argument_text if separator else "")
+    if command_name in {"WRAP", "UNWRAP", "Queue", "TxQueue"}:
+        return LegacyWebCommand(name=command_name)
 
     fields = text.split(",")
     if len(fields) > MAX_FIELDS:
@@ -457,6 +480,10 @@ def _parse_pool_command(command_name: str, argument_text: str) -> Command:
         case "PoolLogin":
             login_payload = _parse_json_payload(argument_text, PoolLoginPayload)
             return PoolLoginCommand(payload=login_payload)
+        case "PoolLogout":
+            if "," in argument_text or not re.fullmatch(_IDENTIFIER_PATTERN, argument_text):
+                raise ProtocolError(ProtocolErrorCode.INVALID_ARGUMENTS, "invalid pool identifier")
+            return PoolLogoutCommand(identifier=argument_text)
         case "PoolLoginAdd":
             password, separator, payload_text = argument_text.partition(",")
             if not separator:

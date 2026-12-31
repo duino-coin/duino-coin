@@ -157,6 +157,50 @@ async def test_settles_rewards_and_workers_from_legacy_endpoints() -> None:
     ]
 
 
+async def test_settle_uploaded_handles_legacy_reward_map_and_short_workers() -> None:
+    transactions = FakeTransactions(result=RewardCreditResult(credited=1, skipped=0))
+    registry = FakeRegistry()
+    async with httpx.AsyncClient(
+        transport=_transport(rewards={}),
+        timeout=1.0,
+    ) as client:
+        service = PoolSettlementService(
+            pools=FakePools(),  # type: ignore[arg-type]
+            transactions=transactions,  # type: ignore[arg-type]
+            registry=registry,  # type: ignore[arg-type]
+            client=client,
+        )
+        result = await service.settle_uploaded(
+            "pool-1",
+            rewards_payload={"alice": 1.5},
+            workers_payload={
+                "0000000000000001": {
+                    "u": "alice",
+                    "h": 50.0,
+                    "a": 2,
+                    "r": 0,
+                    "d": 5,
+                    "sft": "miner",
+                    "al": "DUCO-S1",
+                    "p": "rs-node-1",
+                    "ip": "127.0.0.1",
+                }
+            },
+        )
+
+    assert result.credited == 1
+    assert result.workers_settled == 1
+    pool_id, batch = transactions.calls[0]
+    assert pool_id == "pool-1"
+    assert [(entry.username, entry.amount) for entry in batch.entries] == [
+        ("alice", Decimal("1.5"))
+    ]
+    assert [heartbeat.thread_id for heartbeat in registry.heartbeats] == ["0000000000000001"]
+    assert registry.heartbeats[0].username == "alice"
+    assert registry.heartbeats[0].algorithm == "DUCO-S1"
+    assert registry.heartbeats[0].pool == "rs-node-1"
+
+
 async def test_missing_target_returns_none_without_http() -> None:
     pools = FakePools(target=None)
     transactions = FakeTransactions()

@@ -11,6 +11,7 @@ from decimal import Decimal
 from duco_server.config import get_admin_settings
 from duco_server.domain.accounts import InvalidUsernameError, validate_username
 from duco_server.infra.db import Database
+from duco_server.infra.moderation_lists import ModerationFiles
 from duco_server.infra.repos.pools import PoolsRepository, PoolSummary
 from duco_server.infra.repos.users import UserRepository
 
@@ -37,6 +38,21 @@ def build_parser() -> argparse.ArgumentParser:
     unban_parser.add_argument("username")
     unban_parser.add_argument("--actor", default=DEFAULT_ACTOR)
 
+    for command_name in ("verify", "unverify"):
+        verification_parser = subparsers.add_parser(
+            command_name,
+            help=f"{command_name} a user's rig",
+        )
+        verification_parser.add_argument("username")
+        verification_parser.add_argument("--actor", default=DEFAULT_ACTOR)
+
+    for command_name in ("jail", "unjail", "whitelist-user", "unwhitelist-user"):
+        list_parser = subparsers.add_parser(command_name)
+        list_parser.add_argument("username")
+    for command_name in ("whitelist-ip", "unwhitelist-ip"):
+        ip_parser = subparsers.add_parser(command_name)
+        ip_parser.add_argument("ip")
+
     subparsers.add_parser("pools", help="list registered pools")
     return parser
 
@@ -46,9 +62,50 @@ async def execute_command(
     *,
     users: UserRepository,
     pools: PoolsRepository,
+    moderation: ModerationFiles | None = None,
     output: Callable[[str], None] = print,
 ) -> int:
     """Execute one parsed admin command and return a process exit code."""
+    moderation_files = moderation or ModerationFiles()
+    if args.command in {
+        "jail",
+        "unjail",
+        "whitelist-user",
+        "unwhitelist-user",
+        "whitelist-ip",
+        "unwhitelist-ip",
+    }:
+        try:
+            if args.command in {"whitelist-ip", "unwhitelist-ip"}:
+                changed = (
+                    moderation_files.add_whitelisted_ip(args.ip)
+                    if args.command == "whitelist-ip"
+                    else moderation_files.remove_whitelisted_ip(args.ip)
+                )
+                target = args.ip
+            elif args.command in {"jail", "unjail"}:
+                changed = (
+                    moderation_files.add_jailed(args.username)
+                    if args.command == "jail"
+                    else moderation_files.remove_jailed(args.username)
+                )
+                target = args.username
+            elif args.command == "whitelist-user":
+                changed = moderation_files.add_whitelisted_username(args.username)
+                target = args.username
+            else:
+                changed = moderation_files.remove_whitelisted_username(args.username)
+                target = args.username
+        except ValueError as exc:
+            output(f"Invalid request: {exc}")
+            return 2
+        state = (
+            "added"
+            if args.command.startswith(("jail", "whitelist")) and changed
+            else ("removed" if changed else "unchanged")
+        )
+        output(f"{args.command} {target}: {state}")
+        return 0
     if args.command == "pools":
         summaries = await pools.list_pools()
         if not summaries:
@@ -105,6 +162,19 @@ async def execute_command(
             output(f"User not found: {username}")
             return 1
         output(f"Unbanned {username}")
+        return 0
+
+    if args.command in {"verify", "unverify"}:
+        verified = args.command == "verify"
+        updated = await users.set_rig_verified(
+            username,
+            verified=verified,
+            actor=args.actor,
+        )
+        if not updated:
+            output(f"User not found: {username}")
+            return 1
+        output(f"{'Verified' if verified else 'Unverified'} {username}")
         return 0
 
     output(f"Unsupported command: {args.command}")

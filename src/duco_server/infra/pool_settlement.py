@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Final
 from urllib.parse import quote
 
@@ -97,8 +99,14 @@ class PoolSettlementResult:
     workers_skipped: int
 
 
-def parse_reward_batch(raw: object) -> PoolRewardBatch:
-    """Validate a `rewards_*.json` payload into a domain batch."""
+def parse_reward_batch(
+    raw: object,
+    *,
+    batch_id: str | None = None,
+) -> PoolRewardBatch:
+    """Validate rewards JSON (batch schema or legacy `username -> reward` map)."""
+    if isinstance(raw, dict) and "batch_id" not in raw and "entries" not in raw:
+        return _parse_legacy_rewards(raw, batch_id=batch_id)
     try:
         model = _RewardBatchPayload.model_validate(raw)
     except ValidationError as exc:
@@ -117,6 +125,50 @@ def parse_reward_batch(raw: object) -> PoolRewardBatch:
             raise PoolSettlementError(f"invalid reward entry: {exc}") from exc
     try:
         return PoolRewardBatch(batch_id=model.batch_id, entries=tuple(entries))
+    except InvalidRewardBatchError as exc:
+        raise PoolSettlementError(f"invalid reward batch: {exc}") from exc
+
+
+def _parse_legacy_rewards(
+    raw: dict[object, object],
+    *,
+    batch_id: str | None,
+) -> PoolRewardBatch:
+    canonical = json.dumps(
+        raw,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=str,
+    ).encode("utf-8")
+    resolved_batch = batch_id or hashlib.sha256(canonical).hexdigest()[:32]
+    entries: list[PoolRewardEntry] = []
+    for username_key, amount_value in raw.items():
+        username = str(username_key)
+        if isinstance(amount_value, bool) or not isinstance(
+            amount_value, (int, float, str, Decimal)
+        ):
+            raise PoolSettlementError("invalid legacy reward amount")
+        try:
+            amount = Decimal(str(amount_value))
+        except InvalidOperation as exc:
+            raise PoolSettlementError("invalid legacy reward amount") from exc
+        if not amount.is_finite():
+            raise PoolSettlementError("invalid legacy reward amount")
+        if amount <= 0:
+            continue
+        try:
+            entries.append(
+                PoolRewardEntry(
+                    entry_id=username,
+                    username=username,
+                    amount=amount,
+                )
+            )
+        except InvalidRewardBatchError as exc:
+            raise PoolSettlementError(f"invalid reward entry: {exc}") from exc
+    try:
+        return PoolRewardBatch(batch_id=resolved_batch, entries=tuple(entries))
     except InvalidRewardBatchError as exc:
         raise PoolSettlementError(f"invalid reward batch: {exc}") from exc
 
@@ -142,11 +194,10 @@ def parse_workers_payload(raw: object) -> ParsedWorkers:
     skipped = 0
     for item in items:
         try:
+            if isinstance(item, dict) and "u" in item and "username" not in item:
+                heartbeats.append(_parse_legacy_worker(item))
+                continue
             payload = _WorkerPayload.model_validate(item)
-        except ValidationError:
-            skipped += 1
-            continue
-        try:
             heartbeats.append(
                 MinerHeartbeat(
                     thread_id=payload.thread_id,
@@ -169,9 +220,53 @@ def parse_workers_payload(raw: object) -> ParsedWorkers:
                     ip=payload.ip,
                 )
             )
-        except InvalidMinerSessionError:
+        except (ValidationError, InvalidMinerSessionError, TypeError, ValueError):
             skipped += 1
     return ParsedWorkers(heartbeats=tuple(heartbeats), skipped=skipped)
+
+
+def _parse_legacy_worker(item: dict[object, object]) -> MinerHeartbeat:
+    def text(key: str) -> str | None:
+        value = item.get(key)
+        if value is None:
+            return None
+        rendered = str(value)
+        return rendered or None
+
+    def optional_int(key: str) -> int | None:
+        value = item.get(key)
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return int(float(str(value)))
+        except (TypeError, ValueError):
+            return None
+
+    thread_id = text("threadid") or text("thread_id")
+    if thread_id is None:
+        raise ValueError("missing legacy threadid")
+    hashrate = item.get("h", 0.0)
+    ping = item.get("pg", 0)
+    return MinerHeartbeat(
+        thread_id=thread_id,
+        username=str(item.get("u", "")),
+        hashrate=float(str(hashrate)) if hashrate is not None else 0.0,
+        sharetime=(float(str(item["s"])) if item.get("s") is not None else None),
+        accepted=optional_int("a") or 0,
+        rejected=optional_int("r") or 0,
+        diff=optional_int("d"),
+        software=text("sft"),
+        identifier=text("id"),
+        algorithm=text("al"),
+        pool=text("p"),
+        walletid=text("wd"),
+        threads=optional_int("c"),
+        kolkaid=optional_int("k"),
+        ping=int(float(str(ping))) if ping is not None else 0,
+        iot=text("it"),
+        sharerate=None,
+        ip=text("ip"),
+    )
 
 
 def _target_base_url(target: PoolSettlementTarget) -> str:
@@ -214,28 +309,54 @@ class PoolSettlementService:
         workers_url = f"{base_url}/workers_{encoded_name}.json"
 
         rewards_raw = await self._fetch_json(rewards_url)
-        batch = parse_reward_batch(rewards_raw)
+        workers_raw: object | None = None
+        try:
+            workers_raw = await self._fetch_json(workers_url)
+        except Exception as exc:
+            logger.warning(
+                "worker fetch failed for pool %s: %s",
+                validated_pool,
+                exc,
+            )
+        return await self.settle_uploaded(
+            validated_pool,
+            rewards_payload=rewards_raw,
+            workers_payload=workers_raw,
+        )
+
+    async def settle_uploaded(
+        self,
+        pool_id: str,
+        *,
+        rewards_payload: object,
+        workers_payload: object | None = None,
+        batch_id: str | None = None,
+    ) -> PoolSettlementResult:
+        """Settle uploaded/multipart pool payloads (batch schema or legacy maps)."""
+        try:
+            validated_pool = validate_pool_identifier(pool_id)
+        except InvalidPoolIdentifierError as exc:
+            raise PoolSettlementError("invalid pool identifier") from exc
+        batch = parse_reward_batch(rewards_payload, batch_id=batch_id)
         credit: RewardCreditResult = await self._transactions.credit_pool_rewards(
             pool_id=validated_pool,
             batch=batch,
         )
-
         workers_settled = 0
         workers_skipped = 0
-        try:
-            workers_raw = await self._fetch_json(workers_url)
-            parsed_workers = parse_workers_payload(workers_raw)
-            workers_skipped = parsed_workers.skipped
-            for heartbeat in parsed_workers.heartbeats:
-                await self._registry.touch(heartbeat)
-                workers_settled += 1
-        except Exception as exc:
-            logger.warning(
-                "worker settlement failed for pool %s: %s",
-                validated_pool,
-                exc,
-            )
-
+        if workers_payload is not None:
+            try:
+                parsed_workers = parse_workers_payload(workers_payload)
+                workers_skipped = parsed_workers.skipped
+                for heartbeat in parsed_workers.heartbeats:
+                    await self._registry.touch(heartbeat)
+                    workers_settled += 1
+            except Exception as exc:
+                logger.warning(
+                    "worker settlement failed for pool %s: %s",
+                    validated_pool,
+                    exc,
+                )
         logger.info(
             "pool %s batch %s settled: credited=%d skipped=%d workers=%d",
             validated_pool,

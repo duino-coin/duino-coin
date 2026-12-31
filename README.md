@@ -163,6 +163,24 @@ drain every 30 s, backups daily at 03:00 UTC. Queued jobs: `run_alt_ip_check_tas
 `run_alt_chain_check_task`. The module-level CLI workers (`python -m duco_server.workers.*
 --once`) remain available for one-off runs.
 
+## duco-pools-rs compatibility
+
+The gateway greets each connection with `SERVER_VER` (default `4.0`), supports
+`PoolLogin`, `PoolLogout`, `PoolSync` and serves the pool HTTP API on the health port:
+`POST /pool_sync/` (multipart `rewards`/`workers` files + query telemetry),
+`GET /poolsyncdata/curve.json` (`POOL_CURVE_FILE`) and `GET /poolsyncdata/bans.json`.
+Legacy reward maps `{"user": 1.23}` and short-key worker JSON (`u/h/a/r/d/sft/...`) are
+accepted; HMAC signatures are verified when present and become mandatory with
+`POOL_REQUIRE_HMAC=true`.
+
+The exporter also generates the legacy SQLite files expected by the prod `app.py`:
+`config/crypto_database.db`, `config/gift_cards.db`, `config/limits.db`,
+`config/alt_accounts.db`, `charts/prices.db`, `charts/active_users.db`.
+
+Additional admin CLI commands: `verify`, `unverify`, `jail`, `unjail`, `whitelist-user`,
+`unwhitelist-user`, `whitelist-ip`, `unwhitelist-ip`. ETL `--files-dir PATH` publishes
+legacy moderation/notice files.
+
 ## Health endpoints, metrics and logs
 
 Set `HEALTH_PORT` (and optionally `HEALTH_HOST`, default `127.0.0.1`) to expose tiny

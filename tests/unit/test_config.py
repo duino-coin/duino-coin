@@ -33,7 +33,7 @@ def test_settings_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.hmac_secret.get_secret_value() == "super-secret"
     assert settings.pool_password is None
     assert settings.admin_password is None
-    assert settings.server_ver == "2.0.0"
+    assert settings.server_ver == "4.0"
     assert settings.ports == "2806-2815"
     assert settings.health_host == "127.0.0.1"
     assert settings.health_port is None

@@ -16,6 +16,7 @@ from duco_server.gateway.handlers.pool_sync import (
     POOL_INVALID_SIGNATURE_RESPONSE,
     POOL_LOGIN_FAILED_RESPONSE,
     POOL_LOGIN_OK_RESPONSE,
+    POOL_LOGOUT_OK_RESPONSE,
     POOL_MANAGEMENT_DISABLED_RESPONSE,
     POOL_REMOVE_OK_RESPONSE,
     POOL_SYNC_NO_POOL_RESPONSE,
@@ -29,6 +30,7 @@ from duco_server.gateway.protocol import (
     PoolLoginCommand,
     PoolLoginPayload,
     PoolLoginRemoveCommand,
+    PoolLogoutCommand,
     PoolSyncBlocks,
     PoolSyncCommand,
     PoolSyncPayload,
@@ -46,10 +48,16 @@ class FakePools:
     sync_result: bool = True
     add_outcome: PoolRegistrationOutcome = PoolRegistrationOutcome.CREATED
     remove_result: bool = True
+    logout_result: bool = True
     login_calls: list[dict[str, Any]] = field(default_factory=list)
     sync_calls: list[dict[str, Any]] = field(default_factory=list)
     add_calls: list[dict[str, Any]] = field(default_factory=list)
     remove_calls: list[str] = field(default_factory=list)
+    logout_calls: list[str] = field(default_factory=list)
+
+    async def logout_pool(self, identifier: str) -> bool:
+        self.logout_calls.append(identifier)
+        return self.logout_result
 
     async def login_pool(self, *, identifier: str, host: str, port: int) -> bool:
         self.login_calls.append({"identifier": identifier, "host": host, "port": port})
@@ -119,6 +127,7 @@ def _handler(
     pools: FakePools | None = None,
     pool_password: str | None = POOL_SECRET,
     hmac_secret: str | None = None,
+    require_hmac_signature: bool = False,
     settlement: FakeSettlement | None = None,
 ) -> tuple[PoolHandler, FakePools]:
     repository = pools or FakePools()
@@ -128,6 +137,7 @@ def _handler(
         pools=repository,  # type: ignore[arg-type]
         pool_password=secret,
         hmac_secret=hmac,
+        require_hmac_signature=require_hmac_signature,
         settlement=settlement,  # type: ignore[arg-type]
     )
     return handler, repository
@@ -305,7 +315,10 @@ async def test_pool_sync_and_login_verify_hmac_signature_when_configured() -> No
         version=4.0,
     )
     signed_login = PoolLoginPayload(**_sign_payload(login_payload, hmac_secret))
-    handler, pools = _handler(hmac_secret=hmac_secret)
+    handler, pools = _handler(
+        hmac_secret=hmac_secret,
+        require_hmac_signature=True,
+    )
 
     result = await handler.handle_login(PoolLoginCommand(payload=signed_login))
     assert result == PoolLoginResult(
@@ -352,7 +365,10 @@ async def test_pool_login_add_verifies_hmac_signature() -> None:
         hidden=command.payload.hidden,
     )
     signed = PoolLoginAddPayload(**_sign_payload(unsigned, hmac_secret))
-    handler, pools = _handler(hmac_secret=hmac_secret)
+    handler, pools = _handler(
+        hmac_secret=hmac_secret,
+        require_hmac_signature=True,
+    )
 
     rejected = await handler.handle_add(command)
     assert rejected == POOL_INVALID_SIGNATURE_RESPONSE
@@ -361,6 +377,32 @@ async def test_pool_login_add_verifies_hmac_signature() -> None:
     accepted = await handler.handle_add(PoolLoginAddCommand(password=POOL_SECRET, payload=signed))
     assert accepted == POOL_LOGIN_OK_RESPONSE
     assert len(pools.add_calls) == 1
+
+
+async def test_pool_unsigned_payloads_allowed_when_hmac_not_required() -> None:
+    handler, pools = _handler(hmac_secret="pool-hmac-secret")
+
+    result = await handler.handle_login(_login_command())
+
+    assert result == PoolLoginResult(
+        response=POOL_LOGIN_OK_RESPONSE,
+        identifier="pool-1",
+    )
+    assert len(pools.login_calls) == 1
+
+
+async def test_pool_logout_marks_pool_offline() -> None:
+    handler, pools = _handler()
+    pools.logout_result = True
+
+    response = await handler.handle_logout(PoolLogoutCommand(identifier="pool-1"))
+
+    assert response == POOL_LOGOUT_OK_RESPONSE
+    assert pools.logout_calls == ["pool-1"]
+
+    pools.logout_result = False
+    response = await handler.handle_logout(PoolLogoutCommand(identifier="missing"))
+    assert response == POOL_IDENTIFIER_NOT_FOUND_RESPONSE
 
 
 async def test_pool_login_add_is_disabled_without_configured_secret() -> None:

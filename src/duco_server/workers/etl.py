@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import json
 import logging
+import os
 import sqlite3
+import tempfile
 from collections import Counter
 from collections.abc import AsyncIterator, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -1066,6 +1069,59 @@ def _batches(
         yield batch
 
 
+def sync_legacy_files(legacy_dir: Path, target_dir: Path) -> TableReport:
+    """Validate and atomically publish legacy moderation/notice files."""
+    report = TableReport("files")
+    candidates = [
+        "config/banned.txt",
+        "config/jailed.txt",
+        "config/whitelisted.txt",
+        "config/whitelistedUsernames.txt",
+        "config/bans.json",
+        "bans.json",
+    ]
+    noticed_dir = legacy_dir / "config" / "notices"
+    if noticed_dir.is_dir():
+        for source in sorted(noticed_dir.glob("*.json")):
+            candidates.append(source.relative_to(legacy_dir).as_posix())
+    seen: set[str] = set()
+    for relative in candidates:
+        if relative in seen:
+            continue
+        seen.add(relative)
+        source = legacy_dir / relative
+        if not source.is_file():
+            continue
+        report.read += 1
+        try:
+            content = source.read_text(encoding="utf-8")
+            if relative.endswith(".json"):
+                json.loads(content)
+        except (OSError, ValueError):
+            report.skipped += 1
+            report.reasons[f"invalid {relative}"] += 1
+            continue
+        destination = target_dir / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            dir=destination.parent,
+        )
+        temporary_path = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_path, destination)
+        except Exception:
+            temporary_path.unlink(missing_ok=True)
+            raise
+        report.written += 1
+    return report
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the legacy ETL CLI parser."""
     parser = argparse.ArgumentParser(
@@ -1082,6 +1138,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--tables",
         default=None,
         help="optional comma-separated table subset (default: all)",
+    )
+    parser.add_argument(
+        "--files-dir",
+        type=Path,
+        default=None,
+        help="optional output directory to publish legacy text/JSON moderation files",
     )
     parser.add_argument(
         "--batch-size",
@@ -1118,6 +1180,11 @@ async def run_etl_worker(args: argparse.Namespace) -> int:
             else None
         )
         report = await etl.run(tables)
+        if args.files_dir is not None:
+            report.tables["files"] = sync_legacy_files(
+                args.legacy_dir,
+                args.files_dir,
+            )
         _print_report(report)
         return 1 if any(table.error for table in report.tables.values()) else 0
     finally:

@@ -13,11 +13,22 @@ from typing import Any
 
 import pytest
 
+from duco_server.infra.repos.alts import LegacyAltAccountRow
 from duco_server.infra.repos.blocks import BlockExportRow, ChainState
+from duco_server.infra.repos.legacy_read_models import (
+    GiftCardRow,
+    LimitRow,
+    NetworkStatRow,
+)
 from duco_server.infra.repos.miner_sessions import MinerSnapshot
 from duco_server.infra.repos.pools import PoolExportRow
+from duco_server.infra.repos.prices import PriceHistoryRow
 from duco_server.infra.repos.transactions import TransactionExportRow
-from duco_server.infra.repos.users import BalanceExportRow, UserApiStats
+from duco_server.infra.repos.users import (
+    BalanceExportRow,
+    LegacyUserRow,
+    UserApiStats,
+)
 from duco_server.workers.exporter import (
     API_JSON_FILENAME,
     BALANCES_FILENAME,
@@ -38,10 +49,16 @@ from duco_server.workers.exporter import (
     read_pool_rewards_difficulty,
     read_system_stats,
     sync_notices,
+    write_active_users_db,
+    write_alt_accounts_db,
     write_banned_txt,
+    write_gift_cards_db,
     write_json_atomic,
+    write_legacy_users_db,
+    write_limits_db,
     write_minerapi_db,
     write_pools_db,
+    write_prices_db,
     write_transactions_db,
 )
 
@@ -290,6 +307,9 @@ class FakeUsers:
             richest=self.balance_rows[:10],
         )
 
+    async def list_for_legacy_read_model(self) -> tuple[LegacyUserRow, ...]:
+        return ()
+
 
 @dataclass
 class FakePrices:
@@ -309,6 +329,37 @@ class FakePrices:
         self.calls += 1
         return self.rows
 
+    async def list_history(self) -> tuple[PriceHistoryRow, ...]:
+        return ()
+
+
+@dataclass
+class FakeAlts:
+    alt_rows: tuple[LegacyAltAccountRow, ...] = ()
+    chain_rows: tuple[tuple[str, str], ...] = ()
+
+    async def list_legacy_alt_accounts(self) -> tuple[LegacyAltAccountRow, ...]:
+        return self.alt_rows
+
+    async def list_chain_accounts(self) -> tuple[tuple[str, str], ...]:
+        return self.chain_rows
+
+
+@dataclass
+class FakeLegacy:
+    gift_rows: tuple[GiftCardRow, ...] = ()
+    limit_rows: tuple[LimitRow, ...] = ()
+    network_rows: tuple[NetworkStatRow, ...] = ()
+
+    async def list_gift_cards(self) -> tuple[GiftCardRow, ...]:
+        return self.gift_rows
+
+    async def list_limits(self) -> tuple[LimitRow, ...]:
+        return self.limit_rows
+
+    async def list_network_stats(self) -> tuple[NetworkStatRow, ...]:
+        return self.network_rows
+
 
 def _worker(
     output_dir: Path,
@@ -319,6 +370,8 @@ def _worker(
     blocks: FakeBlocks | None = None,
     users: FakeUsers | None = None,
     prices: FakePrices | None = None,
+    alts: FakeAlts | None = None,
+    legacy: FakeLegacy | None = None,
     jailed_file: Path | None = None,
     notices_source_dir: Path | None = None,
     interval_seconds: float = DEFAULT_EXPORT_INTERVAL_SECONDS,
@@ -330,6 +383,8 @@ def _worker(
         blocks=blocks or FakeBlocks(rows=(BLOCK,)),  # type: ignore[arg-type]
         users=users or FakeUsers(balance_rows=(BALANCE,), banned=("mallory",)),  # type: ignore[arg-type]
         prices=prices or FakePrices(),  # type: ignore[arg-type]
+        alts=alts or FakeAlts(),  # type: ignore[arg-type]
+        legacy=legacy or FakeLegacy(),  # type: ignore[arg-type]
         output_dir=output_dir,
         public_dir=output_dir.parent,
         jailed_file=jailed_file or output_dir.parent / "missing-jailed.txt",
@@ -501,6 +556,88 @@ def test_exporter_parser_defaults() -> None:
     assert args.public_dir == Path(".")
     assert args.jailed_file == Path("config/jailed.txt")
     assert args.notices_dir is None
+
+
+def test_legacy_read_model_writers_create_app_sqlite_files(tmp_path: Path) -> None:
+    user = LegacyUserRow(
+        username="alice",
+        password="$2b$hash",
+        email="alice@example.com",
+        balance=Decimal("12.5"),
+        created_at=NOW,
+        rig_verified=True,
+        rig_verified_at=NOW,
+        rig_verified_by="admin",
+        miner_password=1234,
+        stake=1,
+        warnings=0,
+        trustscore=6,
+        reg_country="EU",
+        ban_reason="None",
+        ban=0,
+        max_miners=2,
+    )
+    users_db = tmp_path / "crypto_database.db"
+    cards_db = tmp_path / "gift_cards.db"
+    limits_db = tmp_path / "limits.db"
+    alts_db = tmp_path / "alt_accounts.db"
+    prices_db = tmp_path / "charts" / "prices.db"
+    active_db = tmp_path / "charts" / "active_users.db"
+
+    assert write_legacy_users_db(users_db, [user]) == 1
+    assert (
+        write_gift_cards_db(
+            cards_db,
+            [GiftCardRow("KEY1", NOW, "alice", Decimal("5"))],
+        )
+        == 1
+    )
+    assert (
+        write_limits_db(
+            limits_db,
+            [LimitRow("alice", 500.0, NOW)],
+        )
+        == 1
+    )
+    assert (
+        write_alt_accounts_db(
+            alts_db,
+            [LegacyAltAccountRow("127.0.0.1", "alice,bob", NOW)],
+            [("addr-1", "alice")],
+        )
+        == 2
+    )
+    assert (
+        write_prices_db(
+            prices_db,
+            [PriceHistoryRow("xmg", int(NOW.timestamp()), NOW.date(), Decimal("0.00025"))],
+        )
+        == 1
+    )
+    assert (
+        write_active_users_db(
+            active_db,
+            [NetworkStatRow(NOW.date(), int(NOW.timestamp()), 10, 5, "1 GH/s")],
+        )
+        == 1
+    )
+
+    assert _rows(
+        users_db, "SELECT username, password, balance, created, rig_verified FROM Users"
+    ) == [("alice", "$2b$hash", 12.5, "29/12/2026 12:00:00", "yes@1798545600.0@admin")]
+    assert _rows(cards_db, "SELECT key, username, value FROM Cards") == [("KEY1", "alice", 5.0)]
+    assert _rows(limits_db, "SELECT username, exlimit FROM Limits") == [("alice", 500.0)]
+    assert _rows(alts_db, "SELECT ip_addr, usernames, change FROM alt_accounts") == [
+        ("127.0.0.1", "alice,bob", int(NOW.timestamp()))
+    ]
+    assert _rows(alts_db, "SELECT address, username FROM chain_accounts") == [("addr-1", "alice")]
+    assert _rows(prices_db, "SELECT day_unix, day, price FROM prices_xmg") == [
+        (int(NOW.timestamp()), "2026-12-29", 0.00025)
+    ]
+    assert _rows(
+        active_db,
+        "SELECT day_unix, day, registeredusers, activeminers, hashrate FROM data",
+    ) == [(int(NOW.timestamp()), "2026-12-29", 10, 5, "1 GH/s")]
 
 
 def test_read_pool_rewards_difficulty_reads_net_difficulty(tmp_path: Path) -> None:

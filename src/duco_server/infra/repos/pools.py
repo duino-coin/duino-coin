@@ -141,6 +141,15 @@ class PoolsRepository:
                 )
         return True
 
+    async def logout_pool(self, identifier: str) -> bool:
+        """Mark a pool offline, returning whether it existed."""
+        async with self._database.acquire() as connection:
+            updated = await connection.fetchval(
+                "UPDATE pools SET status = 'False' WHERE identifier = $1 RETURNING identifier",
+                identifier,
+            )
+        return updated is not None
+
     async def remove_pool(self, identifier: str) -> bool:
         """Delete a pool identifier, returning whether it existed."""
         async with self._database.acquire() as connection:

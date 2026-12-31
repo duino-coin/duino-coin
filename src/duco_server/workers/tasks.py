@@ -26,6 +26,7 @@ from duco_server.infra.mailer import Mailer
 from duco_server.infra.redis import create_redis_client
 from duco_server.infra.repos.alts import AltsRepository
 from duco_server.infra.repos.blocks import BlocksRepository
+from duco_server.infra.repos.legacy_read_models import LegacyReadModelRepository
 from duco_server.infra.repos.miner_sessions import MinerSessionRepository
 from duco_server.infra.repos.pools import PoolsRepository
 from duco_server.infra.repos.prices import PriceRepository
@@ -161,6 +162,8 @@ async def run_exporter_task(ctx: dict[Any, Any]) -> ExportResult | None:
         blocks=BlocksRepository(database),
         users=UserRepository(database),
         prices=PriceRepository(database),
+        alts=AltsRepository(database),
+        legacy=LegacyReadModelRepository(database),
         output_dir=Path(settings.exporter_output_dir),
         public_dir=Path(settings.exporter_public_dir),
         jailed_file=Path(settings.exporter_jailed_file),

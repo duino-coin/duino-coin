@@ -1,10 +1,21 @@
 """Price history repository."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 
 from duco_server.infra.db import Database
+
+
+@dataclass(frozen=True, slots=True)
+class PriceHistoryRow:
+    """Price history row cloned into legacy `prices_<asset>` tables."""
+
+    asset: str
+    day_unix: int
+    day: date
+    price: Decimal
 
 
 class PriceRepository:
@@ -12,6 +23,22 @@ class PriceRepository:
 
     def __init__(self, database: Database) -> None:
         self._database = database
+
+    async def list_history(self) -> tuple[PriceHistoryRow, ...]:
+        """Return all price history rows ordered by asset and day."""
+        async with self._database.acquire() as connection:
+            rows = await connection.fetch(
+                "SELECT asset, day_unix, day, price FROM price_history ORDER BY asset, day_unix"
+            )
+        return tuple(
+            PriceHistoryRow(
+                asset=str(row["asset"]),
+                day_unix=int(row["day_unix"]),
+                day=row["day"],
+                price=Decimal(str(row["price"])),
+            )
+            for row in rows
+        )
 
     async def latest_prices(self) -> dict[str, Decimal]:
         """Return the most recent stored price for every asset."""
