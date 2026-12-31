@@ -14,7 +14,7 @@ import os
 import sqlite3
 from collections.abc import Awaitable, Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final
 
 if TYPE_CHECKING:
@@ -64,14 +64,22 @@ DUCO_PASS: Final = os.environ.get("DUCO_EMAIL_PASS", "")
 DUCO_EMAIL_ALT: Final = DUCO_EMAIL
 NodeS_Overide: Final = os.environ.get("NODES_OVERRIDE", "")
 CAPTCHA_SECRET_KEY: Final = os.environ.get("CAPTCHA_SECRET_KEY", "")
+WRAPPER_KEY: Final = os.environ.get("WRAPPER_KEY", "")
 
 jail: list[str] = []
+
+
+def admin_print(*messages: object) -> None:
+    """Log a legacy administrative message."""
+    logger.info(" ".join(str(message) for message in messages))
+
+
 global_last_block_hash: Final = "ba29a15896fd2d792d5c4b60668bf2b9feebc51d"
 
 
 def now() -> datetime:
-    """Return the current UTC timestamp."""
-    return datetime.now(UTC)
+    """Return the current local timestamp (naive, matching legacy `datetime.now()`)."""
+    return datetime.now()
 
 
 def _get_firewall() -> Firewall:
@@ -466,8 +474,10 @@ __all__ = [
     "SAVE_TIME",
     "SERVER_VER",
     "SOCKET_TIMEOUT",
+    "WRAPPER_KEY",
     "NodeS_Overide",
     "acc_check",
+    "admin_print",
     "alt_check",
     "buy_finished_mail",
     "email_exists",

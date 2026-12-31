@@ -30,9 +30,16 @@ class FakeFirewall:
         return self.result
 
 
+def test_compat_server_now_is_naive_local_like_legacy() -> None:
+    timestamp = Server.now()
+    assert timestamp.tzinfo is None
+
+
 def test_compat_server_exports_legacy_constants() -> None:
     assert Server.DB_TIMEOUT == 3
     assert Server.SERVER_VER == 4.0
+    assert isinstance(Server.WRAPPER_KEY, str)
+    assert callable(Server.admin_print)
     assert Server.CONFIG_MINERAPI == "config/minerapi.db"
     assert Server.CONFIG_TRANSACTIONS == "config/transactions.db"
     assert Server.CONFIG_ALTS == "config/alt_accounts.db"

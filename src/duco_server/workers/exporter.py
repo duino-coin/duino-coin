@@ -185,20 +185,20 @@ def write_minerapi_db(path: Path, rows: Sequence[MinerSnapshot]) -> int:
                     row.threadid,
                     row.username,
                     row.hashrate,
-                    row.sharetime,
+                    row.sharetime if row.sharetime is not None else 0.0,
                     row.accepted,
                     row.rejected,
-                    row.diff,
+                    row.diff if row.diff is not None else 0,
                     row.software,
                     row.identifier,
                     row.algorithm,
                     row.pool,
                     row.walletid,
                     row.threads,
-                    row.kolkaid,
+                    row.kolkaid if row.kolkaid is not None else 0,
                     row.ping,
                     row.iot,
-                    row.sharerate,
+                    row.sharerate if row.sharerate is not None else 0,
                 )
                 for row in rows
             ],
@@ -212,22 +212,22 @@ def write_transactions_db(path: Path, rows: Sequence[TransactionExportRow]) -> i
         connection.execute("DROP TABLE IF EXISTS Transactions")
         connection.execute(
             "CREATE TABLE Transactions ("
-            "id INTEGER PRIMARY KEY, timestamp INTEGER, username TEXT, "
-            "recipient TEXT, amount REAL, hash TEXT, memo TEXT, ip_addr TEXT)"
+            "timestamp TEXT, username TEXT, recipient TEXT, amount REAL, "
+            "hash TEXT, memo TEXT, id INTEGER PRIMARY KEY, ip_addr TEXT)"
         )
         connection.executemany(
             "INSERT INTO Transactions "
-            "(id, timestamp, username, recipient, amount, hash, memo, ip_addr) "
+            "(timestamp, username, recipient, amount, hash, memo, id, ip_addr) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 (
-                    row.id,
-                    row.timestamp,
+                    datetime.fromtimestamp(row.timestamp, tz=UTC).strftime("%d/%m/%Y %H:%M:%S"),
                     row.username,
                     row.recipient,
                     row.amount,
                     row.tx_hash,
                     row.memo,
+                    row.id,
                     row.ip_addr,
                 )
                 for row in rows

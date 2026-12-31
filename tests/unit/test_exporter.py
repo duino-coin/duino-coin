@@ -165,11 +165,36 @@ def test_sqlite_writers_create_wal_snapshots_with_legacy_columns(tmp_path: Path)
     ]
     assert _rows(
         transactions,
+        "SELECT timestamp, username, recipient, amount, hash, memo, id, ip_addr FROM Transactions",
+    ) == [
+        (
+            "29/12/2026 12:00:00",
+            "alice",
+            "bob",
+            12.5,
+            "abc123",
+            "rent",
+            10,
+            "127.0.0.1",
+        )
+    ]
+    assert [column[1] for column in _rows(transactions, "PRAGMA table_info(Transactions)")] == [
+        "timestamp",
+        "username",
+        "recipient",
+        "amount",
+        "hash",
+        "memo",
+        "id",
+        "ip_addr",
+    ]
+    assert _rows(
+        transactions,
         "SELECT id, timestamp, username, recipient, amount, hash, memo, ip_addr FROM Transactions",
     ) == [
         (
             10,
-            int(NOW.timestamp()),
+            "29/12/2026 12:00:00",
             "alice",
             "bob",
             12.5,
