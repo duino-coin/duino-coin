@@ -13,8 +13,9 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
+from redis.asyncio import Redis as AsyncRedis
 from rich.markup import escape
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -34,6 +35,7 @@ from duco_server.config import get_admin_settings
 from duco_server.gateway.sessions import SessionStore
 from duco_server.infra.db import Database
 from duco_server.infra.firewall import Firewall
+from duco_server.infra.logging_config import LOG_STREAM_NAME
 from duco_server.infra.redis import create_redis_client
 from duco_server.infra.repos.admin_metrics import AdminMetricsRepository
 from duco_server.infra.repos.pools import (
@@ -54,6 +56,7 @@ HISTORY_LENGTH: Final = 72
 MAX_LOG_LINES: Final = 2500
 MAX_LOG_TAIL_BYTES: Final = 256 * 1024
 LOG_POLL_SECONDS: Final = 0.5
+LOG_STREAM_BLOCK_MS: Final = 1000
 
 _LEVELS: Final = {
     "DEBUG": 10,
@@ -217,6 +220,7 @@ class AdminTuiApp(App[None]):
         *,
         refresh_interval: float = DEFAULT_REFRESH_INTERVAL_SECONDS,
         log_file: Path | None = None,
+        redis: AsyncRedis | None = None,
     ) -> None:
         super().__init__()
         if refresh_interval < 0:
@@ -224,6 +228,7 @@ class AdminTuiApp(App[None]):
         self._service = service
         self._refresh_interval = refresh_interval
         self._log_file = log_file
+        self._redis = redis
         self._log_filter = "ALL"
         self._log_lines: deque[str] = deque(maxlen=MAX_LOG_LINES)
         self._history: dict[str, deque[float]] = {
@@ -392,12 +397,79 @@ class AdminTuiApp(App[None]):
             log = self.query_one("#logs-view", RichLog)
         except NoMatches:
             return
+        if self._redis is not None:
+            await self._tail_redis_logs(log)
+            return
         if self._log_file is None:
             log.write(
-                "[yellow]No log file configured.[/] Set [bold]LOG_FILE[/] in the "
-                "environment/.env or pass [bold]--log-file PATH[/] to tail realtime "
-                "gateway/worker JSON logs."
+                "[yellow]No log source configured.[/] Start the gateway/worker with "
+                "Redis enabled so their logs stream to the admin console."
             )
+            return
+        await self._tail_file_logs(log)
+
+    async def _tail_redis_logs(self, log: RichLog) -> None:
+        """Read the gateway/worker log stream published by RedisLogHandler."""
+        redis = self._redis
+        if redis is None:
+            return
+        last_id = "0-0"
+        initialized = False
+        warned = False
+        while True:
+            try:
+                if not initialized:
+                    recent = await redis.xrevrange(
+                        LOG_STREAM_NAME,
+                        max="+",
+                        min="-",
+                        count=MAX_LOG_LINES,
+                    )
+                    entries = list(reversed(recent or []))
+                    lines = [
+                        decoded
+                        for _entry_id, fields in entries
+                        if (decoded := _decode_stream_fields(fields))
+                    ]
+                    if lines:
+                        self._append_log_lines(lines)
+                    if entries:
+                        last_id = _decode_entry_id(entries[-1][0])
+                    initialized = True
+                    warned = False
+                else:
+                    raw_response = await redis.xread(
+                        {LOG_STREAM_NAME: last_id},
+                        block=LOG_STREAM_BLOCK_MS,
+                        count=MAX_LOG_LINES,
+                    )
+                    response = cast(
+                        "list[tuple[object, list[tuple[object, dict[str, object]]]]] | None",
+                        raw_response,
+                    )
+                    for _stream, stream_entries in response or []:
+                        lines = [
+                            decoded
+                            for _entry_id, fields in stream_entries
+                            if (decoded := _decode_stream_fields(fields))
+                        ]
+                        if lines:
+                            self._append_log_lines(lines)
+                        if stream_entries:
+                            last_id = _decode_entry_id(stream_entries[-1][0])
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not warned:
+                    log.write(f"[yellow]Redis log stream unavailable:[/] {escape(str(exc))}")
+                    warned = True
+                if not initialized and self._log_file is not None:
+                    await self._tail_file_logs(log)
+                    return
+                await asyncio.sleep(LOG_POLL_SECONDS)
+
+    async def _tail_file_logs(self, log: RichLog) -> None:
+        if self._log_file is None:
             return
         tailer = _LogTailer(self._log_file)
         warned = False
@@ -976,6 +1048,23 @@ class _LogTailer:
         ]
 
 
+def _decode_entry_id(value: object) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _decode_stream_fields(fields: object) -> str | None:
+    if not isinstance(fields, dict):
+        return None
+    raw = fields.get("line")
+    if raw is None:
+        return None
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return str(raw)
+
+
 def _threshold_for_filter(value: str) -> int:
     if value == "ALL":
         return 0
@@ -1073,7 +1162,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--log-file",
         type=Path,
         default=None,
-        help="JSON log file to tail in the Logs pane (defaults to LOG_FILE)",
+        help="fallback JSON log file if the Redis log stream is unavailable",
     )
     return parser
 
@@ -1103,6 +1192,7 @@ async def run_admin_tui(
                 service,
                 refresh_interval=refresh_interval,
                 log_file=resolved_log,
+                redis=redis,
             )
             await app.run_async()
         finally:

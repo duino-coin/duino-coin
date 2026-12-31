@@ -210,6 +210,7 @@ class GatewayApplication:
         await self.http_client.aclose()
         await self.database.close()
         await self.redis.aclose()
+        logger.info("gateway stopped")
 
     async def serve(self) -> None:
         """Start listeners and wait for SIGINT/SIGTERM before shutting down."""
@@ -255,7 +256,12 @@ async def run_gateway(settings: Settings) -> None:
 def main() -> None:
     """Process entrypoint for the protocol gateway."""
     settings = get_settings()
-    configure_logging(settings.log_level, log_file=settings.log_file)
+    configure_logging(
+        settings.log_level,
+        log_file=settings.log_file,
+        redis_url=settings.redis_url,
+    )
+    logger.info("starting DUCO gateway", extra={"ports": settings.ports})
     run_async(run_gateway(settings))
 
 

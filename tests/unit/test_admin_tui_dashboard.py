@@ -5,15 +5,22 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+from redis import Redis
 from textual.widgets import DataTable, Input, RichLog, Sparkline, Static
 
-from duco_server.infra.logging_config import configure_logging
+from duco_server.infra.logging_config import (
+    LOG_STREAM_NAME,
+    JsonFormatter,
+    RedisLogHandler,
+    configure_logging,
+)
 from duco_server.infra.repos.admin_metrics import (
     AuditEntry,
     DashboardDBStats,
@@ -320,3 +327,137 @@ def test_configure_logging_writes_json_to_log_file(tmp_path: Path) -> None:
         root.handlers.clear()
         root.handlers.extend(old_handlers)
         root.setLevel(old_level)
+
+
+def test_redis_log_handler_publishes_json_lines() -> None:
+    calls: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+
+    class FakeRedis:
+        def xadd(
+            self,
+            name: str,
+            fields: dict[str, Any],
+            *,
+            maxlen: int | None = None,
+            approximate: bool | None = None,
+        ) -> str:
+            calls.append(
+                (
+                    name,
+                    fields,
+                    {"maxlen": maxlen, "approximate": approximate},
+                )
+            )
+            return "1-0"
+
+        def close(self) -> None:
+            return None
+
+    handler = RedisLogHandler(
+        "redis://unused:6379/0",
+        client_factory=lambda: cast(Redis, FakeRedis()),
+    )
+    handler.setFormatter(JsonFormatter())
+    record = logging.LogRecord(
+        "duco_server.test",
+        logging.INFO,
+        __file__,
+        1,
+        "hello redis",
+        (),
+        None,
+    )
+    try:
+        handler.emit(record)
+        deadline = time.monotonic() + 2.0
+        while not calls and time.monotonic() < deadline:
+            time.sleep(0.01)
+    finally:
+        handler.close()
+    assert len(calls) == 1
+    name, fields, options = calls[0]
+    assert name == LOG_STREAM_NAME
+    assert options["approximate"] is True
+    assert options["maxlen"] == 5000
+    payload = json.loads(fields["line"])
+    assert payload["message"] == "hello redis"
+    assert payload["level"] == "INFO"
+
+
+class FakeLogRedis:
+    """Minimal async Redis stream fake for the TUI log tailer."""
+
+    def __init__(self, entries: list[tuple[str, dict[str, str]]]) -> None:
+        self.entries = entries
+        self.pending: list[tuple[str, dict[str, str]]] = []
+
+    async def xrevrange(
+        self,
+        name: str,
+        *,
+        max: str = "+",
+        min: str = "-",
+        count: int | None = None,
+    ) -> list[tuple[str, dict[str, str]]]:
+        del max, min, count
+        assert name == LOG_STREAM_NAME
+        return list(reversed(self.entries))
+
+    async def xread(
+        self,
+        streams: dict[str, str],
+        *,
+        block: int | None = None,
+        count: int | None = None,
+    ) -> list[tuple[str, list[tuple[str, dict[str, str]]]]] | None:
+        del streams, block, count
+        if self.pending:
+            return [(LOG_STREAM_NAME, [self.pending.pop(0)])]
+        await asyncio.sleep(0.02)
+        return None
+
+
+async def test_tui_tails_redis_log_stream() -> None:
+    line = json.dumps(
+        {
+            "timestamp": "2026-12-31T12:00:00+00:00",
+            "level": "INFO",
+            "component": "gateway",
+            "message": "client connected",
+        }
+    )
+    fake = FakeLogRedis([("1-0", {"line": line})])
+    app = AdminTuiApp(
+        _service(),
+        refresh_interval=0,
+        redis=cast(Any, fake),
+    )
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        await asyncio.sleep(0.1)
+        await pilot.pause()
+        assert len(app._log_lines) == 1
+        assert "client connected" in app._log_lines[0]
+        fake.pending.append(
+            (
+                "2-0",
+                {
+                    "line": json.dumps(
+                        {
+                            "timestamp": "2026-12-31T12:00:01+00:00",
+                            "level": "WARNING",
+                            "component": "worker",
+                            "message": "synced",
+                        }
+                    )
+                },
+            )
+        )
+        await asyncio.sleep(0.15)
+        await pilot.pause()
+        assert len(app._log_lines) == 2
+        assert "synced" in app._log_lines[1]
+        await _command(app, pilot, "loglevel WARNING")
+        log_view = app.query_one("#logs-view", RichLog)
+        assert len(log_view.lines) == 1

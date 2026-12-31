@@ -215,6 +215,10 @@ class GatewayServer:
         self._writers.add(writer)
         if self._metrics is not None:
             self._metrics.connection_opened()
+        logger.info(
+            "client connected",
+            extra={"component": "gateway", "peer_ip": peer_ip, "port": self._port},
+        )
         session_token: str | None = None
         pool_identifier: str | None = None
         pending = bytearray()
@@ -302,6 +306,10 @@ class GatewayServer:
                 await self._connection_limiter.release(peer_ip)
             if self._metrics is not None:
                 self._metrics.connection_closed()
+            logger.info(
+                "client disconnected",
+                extra={"component": "gateway", "peer_ip": peer_ip, "port": self._port},
+            )
             await _close_writer(writer)
             reset_correlation_id(correlation_token)
 

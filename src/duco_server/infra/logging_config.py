@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import queue
+import threading
+from collections.abc import Callable
 from contextvars import ContextVar, Token
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 from uuid import uuid4
+
+from redis import Redis
 
 _correlation_id: Final[ContextVar[str | None]] = ContextVar(
     "correlation_id",
@@ -17,6 +23,12 @@ _correlation_id: Final[ContextVar[str | None]] = ContextVar(
 _STANDARD_RECORD_ATTRS: Final = frozenset(
     logging.LogRecord("", 0, "", 0, "", (), None).__dict__
 ) | {"message", "asctime"}
+
+LOG_STREAM_NAME: Final = "duco:logs"
+LOG_STREAM_MAXLEN: Final = 5000
+_LOG_QUEUE_MAXSIZE: Final = 2000
+_LOG_WRITER_JOIN_TIMEOUT: Final = 1.0
+type ClientFactory = Callable[[], Redis]
 
 
 def new_correlation_id() -> str:
@@ -66,12 +78,104 @@ class JsonFormatter(logging.Formatter):
         return json.dumps(payload, default=str, ensure_ascii=False)
 
 
+class RedisLogHandler(logging.Handler):
+    """Publish formatted log records to a capped Redis stream without blocking."""
+
+    def __init__(
+        self,
+        redis_url: str,
+        *,
+        stream: str = LOG_STREAM_NAME,
+        maxlen: int = LOG_STREAM_MAXLEN,
+        client_factory: ClientFactory | None = None,
+    ) -> None:
+        super().__init__()
+        self._stream = stream
+        self._maxlen = maxlen
+        self._queue: queue.Queue[str | None] = queue.Queue(maxsize=_LOG_QUEUE_MAXSIZE)
+        self._client_factory = client_factory or _default_client_factory(redis_url)
+        self._thread = threading.Thread(
+            target=self._run,
+            name="duco-log-stream",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Queue one formatted record, dropping lines if the queue is saturated."""
+        try:
+            line = self.format(record)
+        except Exception:
+            self.handleError(record)
+            return
+        with contextlib.suppress(queue.Full):
+            self._queue.put_nowait(line)
+
+    def _run(self) -> None:
+        client: Redis | None = None
+        while True:
+            try:
+                line = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if line is None:
+                break
+            if client is None:
+                with contextlib.suppress(Exception):
+                    client = self._client_factory()
+                if client is None:
+                    continue
+            try:
+                client.xadd(
+                    self._stream,
+                    {"line": line},
+                    maxlen=self._maxlen,
+                    approximate=True,
+                )
+            except Exception:
+                with contextlib.suppress(Exception):
+                    client.close()
+                client = None
+        if client is not None:
+            with contextlib.suppress(Exception):
+                client.close()
+
+    def close(self) -> None:
+        """Stop the writer thread after draining queued lines."""
+        super().close()
+        if not self._thread.is_alive():
+            return
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            return
+        self._thread.join(timeout=_LOG_WRITER_JOIN_TIMEOUT)
+
+
+def _default_client_factory(redis_url: str) -> ClientFactory:
+    def create() -> Redis:
+        return Redis.from_url(
+            redis_url,
+            socket_connect_timeout=0.5,
+            socket_timeout=0.5,
+            decode_responses=True,
+        )
+
+    return create
+
+
 def configure_logging(
     level: str | int = logging.INFO,
     *,
     log_file: str | None = None,
+    redis_url: str | None = None,
 ) -> None:
-    """Configure root logging as JSON, optionally also appending to a file."""
+    """Configure root logging as JSON to stdout, optional file and Redis stream."""
     formatter = JsonFormatter()
     handlers: list[logging.Handler] = []
     console = logging.StreamHandler()
@@ -83,6 +187,10 @@ def configure_logging(
         file_handler = logging.FileHandler(path, encoding="utf-8")
         file_handler.setFormatter(formatter)
         handlers.append(file_handler)
+    if redis_url:
+        redis_handler = RedisLogHandler(redis_url)
+        redis_handler.setFormatter(formatter)
+        handlers.append(redis_handler)
     root = logging.getLogger()
     root.handlers.clear()
     for handler in handlers:

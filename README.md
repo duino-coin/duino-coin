@@ -36,9 +36,12 @@ miners, hashrate, blocks, users, balance, transactions). Type `help` for all com
 `unwhitelist-ip`, `moderation`, `set-balance`, `pools`, `pool-add`, `pool-remove`,
 `pool-logout`, `firewall`, `fw-unban`, `fw-tempban`, `fw-ban`, `logs`, `loglevel`,
 `clearlogs`, `metrics`, `connections`, `refresh`, `clear`, `exit`.
-Set `LOG_FILE` (for gateway/worker) to write structured JSON logs to a file; the
-Logs pane tails it live (`--log-file PATH` overrides `LOG_FILE`). Firewall commands read
-`csf.deny` + `csf.tempban`; configure `FIREWALL_BINARY`, `FIREWALL_DENY_PATH` and
+Gateway and worker logs stream straight from `configure_logging` into the capped Redis
+stream `duco:logs` (`REDIS_URL`); the Logs pane reads it live and shows the same records
+the processes print to stdout. Restart gateway/worker after upgrading so they publish to
+the stream. `LOG_FILE` is still optional for JSON files, and `--log-file PATH` is only a
+fallback when Redis streaming is unavailable. Firewall commands read `csf.deny` +
+`csf.tempban`; configure `FIREWALL_BINARY`, `FIREWALL_DENY_PATH` and
 `FIREWALL_TEMPBAN_PATH` if needed.
 
 Run the TUI tests without PostgreSQL/Redis using fakes:

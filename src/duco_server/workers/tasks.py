@@ -88,8 +88,11 @@ def _as_context(ctx: dict[Any, Any]) -> WorkerContext:
 async def startup(ctx: dict[str, Any]) -> None:
     """Open shared PostgreSQL/Redis/HTTP clients for the arq worker process."""
     settings = get_admin_settings()
-    if settings.log_file:
-        configure_logging(settings.log_level, log_file=settings.log_file)
+    configure_logging(
+        settings.log_level,
+        log_file=settings.log_file,
+        redis_url=settings.redis_url,
+    )
     database = await Database.connect(settings.database_url)
     try:
         redis = create_redis_client(settings.redis_url)
@@ -315,7 +318,11 @@ def main() -> None:
     """Run the arq worker programmatically as a module."""
     from arq.worker import create_worker
 
-    configure_logging(logging.INFO, log_file=os.environ.get("LOG_FILE"))
+    configure_logging(
+        logging.INFO,
+        log_file=os.environ.get("LOG_FILE"),
+        redis_url=os.environ.get("REDIS_URL"),
+    )
     worker = create_worker(cast(WorkerSettingsType, WorkerSettings))
     run_async(worker.async_run())
 
