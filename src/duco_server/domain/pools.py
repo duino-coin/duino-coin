@@ -50,6 +50,8 @@ POOL_SECRET_PATTERN: Final = r"^[A-Za-z0-9_.~-]{32,256}$"  # noqa: S105
 MAX_REWARD_AMOUNT: Final = Decimal("1000")
 MAX_REWARD_BATCH_TOTAL: Final = Decimal("100000")
 MAX_POOL_DAILY_REWARD: Final = Decimal("100000")
+MAX_REWARD_BATCH_ENTRIES: Final = 10_000
+MAX_WORKERS_PER_PAYLOAD: Final = 10_000
 
 
 class PoolRewardCapError(RuntimeError):

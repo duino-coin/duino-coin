@@ -21,10 +21,10 @@ _UPSERT_SESSION_QUERY: Final = (
     "INSERT INTO miner_sessions ("
     "session_id, threadid, username, hashrate, sharetime, accepted, rejected, "
     "diff, software, identifier, algorithm, pool, walletid, threads, kolkaid, "
-    "ping, iot, sharerate, ip, last_seen, expires_at"
+    "ping, iot, sharerate, ip, last_seen, expires_at, pool_id"
     ") VALUES ("
     "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, "
-    "$16, $17, $18, $19, $20, $21"
+    "$16, $17, $18, $19, $20, $21, $22"
     ") ON CONFLICT (threadid) DO UPDATE SET "
     "username = EXCLUDED.username, hashrate = EXCLUDED.hashrate, "
     "sharetime = EXCLUDED.sharetime, accepted = EXCLUDED.accepted, "
@@ -34,7 +34,11 @@ _UPSERT_SESSION_QUERY: Final = (
     "walletid = EXCLUDED.walletid, threads = EXCLUDED.threads, "
     "kolkaid = EXCLUDED.kolkaid, ping = EXCLUDED.ping, iot = EXCLUDED.iot, "
     "sharerate = EXCLUDED.sharerate, ip = EXCLUDED.ip, "
-    "last_seen = EXCLUDED.last_seen, expires_at = EXCLUDED.expires_at"
+    "last_seen = EXCLUDED.last_seen, expires_at = EXCLUDED.expires_at "
+    "WHERE miner_sessions.pool_id IS NOT DISTINCT FROM EXCLUDED.pool_id"
+)
+_COUNT_ACTIVE_FOR_POOL_QUERY: Final = (
+    "SELECT COUNT(*) FROM miner_sessions WHERE pool_id = $1 AND expires_at > $2"
 )
 _DELETE_EXPIRED_QUERY: Final = (
     "DELETE FROM miner_sessions WHERE expires_at <= $1 RETURNING threadid"
@@ -105,8 +109,9 @@ class MinerSessionRepository:
         *,
         last_seen: datetime,
         expires_at: datetime,
+        pool_id: str | None = None,
     ) -> None:
-        """Insert or refresh a miner session identified by its thread id."""
+        """Insert or refresh a miner session owned by the reporting pool."""
         _validate_timestamps(last_seen, expires_at)
         async with self._database.acquire() as connection:
             await connection.execute(
@@ -132,7 +137,16 @@ class MinerSessionRepository:
                 _parse_ip_address(heartbeat.ip),
                 last_seen,
                 expires_at,
+                pool_id,
             )
+
+    async def count_active_for_pool(self, pool_id: str, *, now: datetime) -> int:
+        """Return active miner sessions belonging to a pool."""
+        if now.tzinfo is None:
+            raise ValueError("now must be timezone-aware")
+        async with self._database.acquire() as connection:
+            value = await connection.fetchval(_COUNT_ACTIVE_FOR_POOL_QUERY, pool_id, now)
+        return int(value or 0)
 
     async def delete_expired(self, *, now: datetime) -> tuple[str, ...]:
         """Delete sessions whose TTL elapsed and return their thread ids."""

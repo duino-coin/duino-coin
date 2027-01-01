@@ -24,8 +24,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system duco \
     && useradd --system --gid duco --home-dir /app --shell /usr/sbin/nologin duco \
-    && mkdir -p /app/config /data \
-    && chown -R duco:duco /app /data
+    && mkdir -p /app/config /data /backups \
+    && chown -R duco:duco /app /data /backups
 
 COPY --from=builder --chown=duco:duco /app/.venv /app/.venv
 COPY --from=builder --chown=duco:duco /app/src /app/src

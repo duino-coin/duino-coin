@@ -60,6 +60,8 @@ POOLS_FILENAME: Final = "pools_database.db"
 FOUND_BLOCKS_FILENAME: Final = "foundBlocks.json"
 BALANCES_FILENAME: Final = "balances.json"
 TRANSACTIONS_JSON_FILENAME: Final = "transactions.json"
+TRANSACTIONS_WATERMARK_FILENAME: Final = "transactions.watermark"
+TRANSACTIONS_SCHEMA_VERSION: Final = "redacted_v2"
 BANNED_FILENAME: Final = "banned.txt"
 JAILED_FILENAME: Final = "jailed.json"
 NOTICES_DIRNAME: Final = "notices"
@@ -252,6 +254,7 @@ def write_transactions_db(
             "timestamp TEXT, username TEXT, recipient TEXT, amount REAL, "
             "hash TEXT, memo TEXT, id INTEGER PRIMARY KEY, ip_addr TEXT)"
         )
+        connection.execute("CREATE TABLE IF NOT EXISTS Meta (key TEXT PRIMARY KEY, value TEXT)")
         connection.executemany(
             "INSERT OR REPLACE INTO Transactions "
             "(timestamp, username, recipient, amount, hash, memo, id, ip_addr) "
@@ -269,6 +272,10 @@ def write_transactions_db(
                 )
                 for row in rows
             ],
+        )
+        connection.execute(
+            "INSERT OR REPLACE INTO Meta (key, value) VALUES ('schema', ?)",
+            (TRANSACTIONS_SCHEMA_VERSION,),
         )
     return len(rows)
 
@@ -720,21 +727,31 @@ def write_active_users_db(path: Path, rows: Sequence[NetworkStatRow]) -> int:
     return len(rows)
 
 
-def _last_transaction_id(path: Path) -> int:
-    """Return the highest transaction id already present in the SQLite export."""
+def _transactions_schema_current(path: Path) -> bool:
+    """Return whether an existing export carries the current redaction schema marker."""
     if not path.is_file():
-        return 0
+        return False
     try:
         connection = sqlite3.connect(path, timeout=SQLITE_TIMEOUT_SECONDS)
         try:
-            row = connection.execute("SELECT MAX(id) FROM Transactions").fetchone()
+            row = connection.execute("SELECT value FROM Meta WHERE key = 'schema'").fetchone()
         finally:
             connection.close()
     except sqlite3.Error:
-        return 0
-    if row is None or row[0] is None:
-        return 0
-    return int(row[0])
+        return False
+    return row is not None and str(row[0]) == TRANSACTIONS_SCHEMA_VERSION
+
+
+def _read_watermark(path: Path) -> int | None:
+    try:
+        value = int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    return value if value >= 0 else None
+
+
+def _write_watermark(path: Path, value: int) -> None:
+    _atomic_write_text(path, str(value), mode=0o600)
 
 
 def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
@@ -846,17 +863,30 @@ class ExporterWorker:
             now = self.clock()
             miner_rows = await self.miners.list_active(now=now)
             transactions_path = self.output_dir / TRANSACTIONS_FILENAME
-            last_transaction_id = await asyncio.to_thread(
-                _last_transaction_id,
+            watermark_path = self.output_dir / TRANSACTIONS_WATERMARK_FILENAME
+            schema_current = await asyncio.to_thread(
+                _transactions_schema_current,
                 transactions_path,
             )
+            db_exists = transactions_path.is_file()
+            needs_rebuild = db_exists and not schema_current
+            stored_watermark = (
+                await asyncio.to_thread(_read_watermark, watermark_path)
+                if db_exists and schema_current
+                else None
+            )
+            last_transaction_id = (
+                0 if needs_rebuild or stored_watermark is None else stored_watermark
+            )
             export_after = getattr(self.transactions, "list_for_export_after", None)
-            if callable(export_after):
+            if last_transaction_id > 0 and callable(export_after):
                 transaction_rows = await export_after(last_transaction_id)
             else:
                 all_transaction_rows = await self.transactions.list_for_export()
-                transaction_rows = tuple(
-                    row for row in all_transaction_rows if row.id > last_transaction_id
+                transaction_rows = (
+                    all_transaction_rows
+                    if last_transaction_id == 0
+                    else tuple(row for row in all_transaction_rows if row.id > last_transaction_id)
                 )
             pool_rows = await self.pools.list_for_export()
             block_rows = await self.blocks.list_for_export()
@@ -896,7 +926,7 @@ class ExporterWorker:
                 write_transactions_db,
                 transactions_path,
                 transaction_rows,
-                append=last_transaction_id > 0,
+                append=last_transaction_id > 0 and not needs_rebuild,
             )
             await asyncio.to_thread(
                 write_pools_db,
@@ -962,9 +992,17 @@ class ExporterWorker:
                         existing_tx_json_loaded = True
                 except (OSError, ValueError):
                     existing_tx_json_loaded = False
+            watermark_next = max(
+                (row.id for row in transaction_rows),
+                default=last_transaction_id,
+            )
             if last_transaction_id > 0 and not existing_tx_json_loaded:
                 full_transaction_rows = await self.transactions.list_for_export()
                 existing_tx_json = build_transactions_json(full_transaction_rows)
+                watermark_next = max(
+                    (row.id for row in full_transaction_rows),
+                    default=last_transaction_id,
+                )
             else:
                 existing_tx_json.update(build_transactions_json(transaction_rows))
             await asyncio.to_thread(
@@ -973,6 +1011,7 @@ class ExporterWorker:
                 existing_tx_json,
                 mode=0o644,
             )
+            await asyncio.to_thread(_write_watermark, watermark_path, watermark_next)
             await asyncio.to_thread(
                 write_banned_txt,
                 public / BANNED_FILENAME,
@@ -1126,12 +1165,41 @@ async def run_exporter_worker(args: argparse.Namespace) -> int:
             legacy_compat=settings.exporter_legacy_compat,
             pseudonym_key=_url_secret(settings.database_url),
         )
-        if args.once:
-            return 0 if await worker.run_once() is not None else 1
-        await worker.run_forever()
-        return 0
+        from duco_server.infra.redis import create_redis_client
+
+        redis = create_redis_client(settings.redis_url)
+        lock_key = "duco:exporter:lock"
+        lock_ttl = 600
+
+        async def run_locked() -> bool:
+            token = str(now_utc())
+            acquired = await redis.set(lock_key, token, nx=True, ex=lock_ttl)
+            if not acquired:
+                return False
+            try:
+                return await worker.run_once() is not None
+            finally:
+                try:
+                    current = await redis.get(lock_key)
+                    if current == token:
+                        await redis.delete(lock_key)
+                except Exception:
+                    logger.warning("failed to release exporter lock", exc_info=True)
+
+        try:
+            if args.once:
+                return 0 if await run_locked() else 1
+            while True:
+                await run_locked()
+                await asyncio.sleep(args.interval)
+        finally:
+            await redis.aclose()
     finally:
         await database.close()
+
+
+def now_utc() -> datetime:
+    return datetime.now(UTC)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

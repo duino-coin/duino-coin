@@ -110,6 +110,9 @@ class GatewayApplication:
                 client=http_client,
                 balances=balance_cache,
             )
+            trusted_proxy_networks = tuple(
+                ip_network(cidr) for cidr in parse_cidrs(settings.trusted_proxy_cidrs)
+            )
             if settings.health_port is not None:
                 pool_http = PoolSyncHttpHandler(
                     pools=pool_repository,
@@ -126,6 +129,7 @@ class GatewayApplication:
                     metrics=metrics,
                     extra_handler=pool_http,
                     metrics_token=settings.metrics_token,
+                    trusted_proxy_networks=trusted_proxy_networks,
                 )
             auth = AuthHandler(
                 users=users,
@@ -164,9 +168,6 @@ class GatewayApplication:
                 rate_limiter=rate_limiter,
             )
             misc = MiscHandler(server_ver=settings.server_ver)
-            trusted_proxy_networks = tuple(
-                ip_network(cidr) for cidr in parse_cidrs(settings.trusted_proxy_cidrs)
-            )
             servers = tuple(
                 GatewayServer(
                     auth=auth,

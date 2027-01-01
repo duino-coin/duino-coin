@@ -573,6 +573,32 @@ async def test_exporter_validates_interval_and_stops_immediately(tmp_path: Path)
     assert miners.active_calls == []
 
 
+def test_transactions_export_schema_marker_and_watermark(tmp_path: Path) -> None:
+    from duco_server.workers.exporter import (
+        _read_watermark,
+        _transactions_schema_current,
+        _write_watermark,
+    )
+
+    path = tmp_path / "transactions.db"
+    old = sqlite3.connect(path)
+    old.execute(
+        "CREATE TABLE Transactions (timestamp TEXT, username TEXT, recipient TEXT, "
+        "amount REAL, hash TEXT, memo TEXT, id INTEGER PRIMARY KEY, ip_addr TEXT)"
+    )
+    old.commit()
+    old.close()
+    assert _transactions_schema_current(path) is False
+
+    assert write_transactions_db(path, [TRANSACTION]) == 1
+    assert _transactions_schema_current(path) is True
+
+    watermark = tmp_path / "transactions.watermark"
+    assert _read_watermark(watermark) is None
+    _write_watermark(watermark, 42)
+    assert _read_watermark(watermark) == 42
+
+
 def test_exporter_parser_defaults() -> None:
     args = build_parser().parse_args([])
     assert args.once is False

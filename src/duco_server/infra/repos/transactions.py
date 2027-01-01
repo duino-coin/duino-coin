@@ -208,8 +208,7 @@ class TransactionRepository:
                 str(
                     await connection.fetchval(
                         "SELECT COALESCE(SUM(delta), 0) FROM transactions "
-                        "WHERE kind = 'reward' "
-                        "AND left(idempotency_key, length($1) + 1) = $1 || ':' "
+                        "WHERE kind = 'reward' AND pool_id = $1 "
                         "AND ts >= date_trunc('day', now())",
                         pool_id,
                     )
@@ -221,8 +220,8 @@ class TransactionRepository:
                 key = reward_idempotency_key(pool_id, batch.batch_id, entry.entry_id)
                 inserted = await connection.fetchval(
                     "INSERT INTO transactions "
-                    "(username, delta, kind, memo, idempotency_key) "
-                    "SELECT $1, $2, 'reward', $3, $4 "
+                    "(username, delta, kind, memo, idempotency_key, pool_id) "
+                    "SELECT $1, $2, 'reward', $3, $4, $5 "
                     "WHERE EXISTS (SELECT 1 FROM users WHERE username = $1) "
                     "ON CONFLICT (idempotency_key) DO NOTHING "
                     "RETURNING id",
@@ -230,6 +229,7 @@ class TransactionRepository:
                     entry.amount,
                     memo,
                     key,
+                    pool_id,
                 )
                 if inserted is None:
                     skipped += 1

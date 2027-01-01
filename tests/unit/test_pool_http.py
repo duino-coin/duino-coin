@@ -272,6 +272,7 @@ async def test_migrated_pool_http_requires_secret_signed_rewards_and_unused_nonc
 
     nonce = "nonce-12345678"
     message = _settlement_signature_message(
+        "POST",
         "rsnode",
         "batch-1",
         nonce,
@@ -301,6 +302,53 @@ async def test_migrated_pool_http_requires_secret_signed_rewards_and_unused_nonc
     assert replay is not None
     assert json.loads(replay.body)["success"] is False
     assert len(settlement.calls) == 1
+
+    get_query = {
+        "identifier": "rsnode",
+        "name": "rs-node-1",
+        "port": "6000",
+        "blockIncrease": "3",
+        "cpu": "12.5",
+        "ram": "40.0",
+        "connections": "7",
+    }
+    get_nonce = "get-nonce-12345"
+    get_message = _settlement_signature_message(
+        "GET",
+        "rsnode",
+        "",
+        get_nonce,
+        get_query,
+        b"",
+        None,
+    )
+    get_signature = hmac.new(secret.encode(), get_message, hashlib.sha256).hexdigest()
+    unsigned_get = await handler(
+        HttpRequest(
+            method="GET",
+            path="/pool_sync/",
+            query=get_query,
+            headers={"x-pool-secret": secret},
+            body=b"",
+        )
+    )
+    assert unsigned_get is not None
+    assert json.loads(unsigned_get.body)["success"] is False
+    signed_get = await handler(
+        HttpRequest(
+            method="GET",
+            path="/pool_sync/",
+            query=get_query,
+            headers={
+                "x-pool-secret": secret,
+                "x-pool-nonce": get_nonce,
+                "x-pool-signature": get_signature,
+            },
+            body=b"",
+        )
+    )
+    assert signed_get is not None
+    assert json.loads(signed_get.body)["success"] is True
 
 
 async def test_pool_sync_http_get_records_telemetry_without_settlement() -> None:

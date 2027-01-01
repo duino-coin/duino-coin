@@ -59,7 +59,13 @@ class FakeTransactions:
 class FakeRegistry:
     heartbeats: list[MinerHeartbeat] = field(default_factory=list)
 
-    async def touch(self, heartbeat: MinerHeartbeat) -> object:
+    async def touch(
+        self,
+        heartbeat: MinerHeartbeat,
+        *,
+        pool_id: str | None = None,
+    ) -> object:
+        del pool_id
         self.heartbeats.append(heartbeat)
         return None
 

@@ -323,3 +323,11 @@ def test_pool_payload_validation_error_is_typed() -> None:
         with pytest.raises(ProtocolError) as exc_info:
             parse_line(raw)
         assert exc_info.value.code is ProtocolErrorCode.INVALID_PAYLOAD
+
+
+def test_pool_sync_rejects_infinite_telemetry() -> None:
+    with pytest.raises(ProtocolError):
+        parse_line(
+            b'PoolSync,{"blocks":{"blockIncrease":1},"cpu":1e400,'
+            b'"ram":0,"connections":1,"post":false}'
+        )

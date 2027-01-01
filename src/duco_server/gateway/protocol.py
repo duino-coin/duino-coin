@@ -93,7 +93,7 @@ class PoolLoginPayload(_PoolModel):
     port: Annotated[int, Field(ge=1, le=65535)]
     identifier: Annotated[str, Field(pattern=_IDENTIFIER_PATTERN)]
     name: Annotated[str, Field(min_length=1, max_length=128)]
-    version: Annotated[float, Field(gt=0)]
+    version: Annotated[float, Field(gt=0, le=1_000_000, allow_inf_nan=False)]
     secret: Annotated[str | None, Field(pattern=r"^[A-Za-z0-9_.~-]{32,256}$")] = None
     signature: Annotated[str | None, Field(pattern=r"^[0-9a-fA-F]{64}$")] = None
 
@@ -123,9 +123,9 @@ class PoolSyncPayload(_PoolModel):
     """Pool health and status payload sent during sync."""
 
     blocks: PoolSyncBlocks
-    cpu: Annotated[float, Field(ge=0)]
-    ram: Annotated[float, Field(ge=0)]
-    connections: Annotated[int, Field(ge=0)]
+    cpu: Annotated[float, Field(ge=0, le=1_000_000, allow_inf_nan=False)]
+    ram: Annotated[float, Field(ge=0, le=1_000_000, allow_inf_nan=False)]
+    connections: Annotated[int, Field(ge=0, le=2_147_483_647)]
     post: bool = False
     secret: Annotated[str | None, Field(pattern=r"^[A-Za-z0-9_.~-]{32,256}$")] = None
     signature: Annotated[str | None, Field(pattern=r"^[0-9a-fA-F]{64}$")] = None

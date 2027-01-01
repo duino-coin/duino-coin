@@ -164,13 +164,47 @@ class PoolSyncHttpHandler:
             or not math.isfinite(cpu)
             or not math.isfinite(ram)
             or cpu < 0
+            or cpu > 1_000_000
             or ram < 0
+            or ram > 1_000_000
             or connections < 0
+            or connections > 2_147_483_647
         ):
             return _json(200, False, "Invalid data")
 
         # The host is fixed at registration; query parameters cannot change it.
         host = target.host
+
+        nonce_consumed = False
+        nonce_value = ""
+        if request.method == "GET" and pool_secret:
+            nonce_value = request.headers.get("x-pool-nonce", "").strip()
+            signature = request.headers.get("x-pool-signature", "").strip()
+            if not _NONCE_RE.fullmatch(nonce_value) or not re.fullmatch(
+                r"[0-9a-fA-F]{64}",
+                signature,
+            ):
+                return _json(200, False, "Invalid settlement signature")
+            message = _settlement_signature_message(
+                "GET",
+                pool_id,
+                "",
+                nonce_value,
+                query,
+                b"",
+                None,
+            )
+            expected = hmac.new(
+                pool_secret.encode("utf-8"),
+                message,
+                hashlib.sha256,
+            ).hexdigest()
+            if not hmac.compare_digest(expected, signature.lower()):
+                return _json(200, False, "Invalid settlement signature")
+            consume_nonce = getattr(self._pools, "consume_settlement_nonce", None)
+            if callable(consume_nonce) and not await consume_nonce(pool_id, nonce_value):
+                return _json(200, False, "Settlement nonce already used")
+            nonce_consumed = True
 
         if request.method == "POST":
             try:
@@ -213,6 +247,7 @@ class PoolSyncHttpHandler:
                 ):
                     return _json(200, False, "Invalid settlement signature")
                 message = _settlement_signature_message(
+                    "POST",
                     pool_id,
                     batch_id,
                     nonce,
@@ -264,12 +299,19 @@ class PoolSyncHttpHandler:
                 content_type="application/json; charset=utf-8",
             )
         if not await self._record_sync(pool_id, host, port, cpu, ram, connections, block_increase):
+            if nonce_consumed and nonce_value:
+                await self._release_nonce_value(pool_id, nonce_value)
             return _json(200, False, "Invalid name or pool ID")
         return _json(200, True, "SyncOK")
 
     async def _release_nonce(self, pool_id: str, request: HttpRequest) -> None:
+        await self._release_nonce_value(
+            pool_id,
+            request.headers.get("x-pool-nonce", "").strip(),
+        )
+
+    async def _release_nonce_value(self, pool_id: str, nonce: str) -> None:
         release_nonce = getattr(self._pools, "release_settlement_nonce", None)
-        nonce = request.headers.get("x-pool-nonce", "").strip()
         if callable(release_nonce) and nonce:
             try:
                 await release_nonce(pool_id, nonce)
@@ -303,14 +345,11 @@ class PoolSyncHttpHandler:
 
 
 def _client_ip(request: HttpRequest) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "")
-    parts = [part.strip() for part in forwarded.split(",") if part.strip()]
-    if parts:
-        return parts[-1]
-    return "unknown"
+    return request.client_ip or "unknown"
 
 
 def _settlement_signature_message(
+    method: str,
     pool_id: str,
     batch_id: str,
     nonce: str,
@@ -321,7 +360,7 @@ def _settlement_signature_message(
     telemetry = "\n".join(
         query.get(key, "") for key in ("name", "port", "blockIncrease", "cpu", "ram", "connections")
     )
-    header = f"{pool_id}\n{batch_id}\n{nonce}\n{telemetry}\n".encode()
+    header = f"{method}\n{pool_id}\n{batch_id}\n{nonce}\n{telemetry}\n".encode()
     return header + rewards_bytes + b"\n" + (workers_bytes or b"")
 
 

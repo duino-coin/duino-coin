@@ -357,21 +357,17 @@ def protocol_ban(username: str, reason: str = "None") -> None:
         from duco_server.infra.redis import create_redis_client
         from duco_server.infra.repos.users import UserRepository
 
-        updated = await UserRepository(database).set_ban(
+        redis = create_redis_client(get_admin_settings().redis_url)
+        try:
+            await SessionStore(redis).revoke_user_sessions(username)
+        finally:
+            await redis.aclose()
+        return await UserRepository(database).set_ban(
             username,
             banned=True,
             reason=reason if reason and reason != "None" else "Legacy ban",
             actor="legacy-protocol",
         )
-        if updated:
-            redis = create_redis_client(get_admin_settings().redis_url)
-            try:
-                await SessionStore(redis).revoke_user_sessions(username)
-            except Exception:
-                logger.exception("protocol_ban(%s): failed to revoke sessions", username)
-            finally:
-                await redis.aclose()
-        return updated
 
     try:
         if not _run_coroutine(lambda: _with_database(action)):

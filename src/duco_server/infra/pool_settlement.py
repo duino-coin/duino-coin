@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -15,6 +16,8 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 
 from duco_server.domain.mining import InvalidMinerSessionError, MinerHeartbeat
 from duco_server.domain.pools import (
+    MAX_REWARD_BATCH_ENTRIES,
+    MAX_WORKERS_PER_PAYLOAD,
     InvalidPoolIdentifierError,
     InvalidRewardBatchError,
     PoolRewardBatch,
@@ -115,6 +118,8 @@ def parse_reward_batch(
         model = _RewardBatchPayload.model_validate(raw)
     except ValidationError as exc:
         raise PoolSettlementError("invalid rewards payload") from exc
+    if len(model.entries) > MAX_REWARD_BATCH_ENTRIES:
+        raise PoolSettlementError("invalid rewards payload: too many entries")
     entries: list[PoolRewardEntry] = []
     seen_entry_ids: set[str] = set()
     skipped = 0
@@ -207,6 +212,8 @@ def parse_workers_payload(raw: object) -> ParsedWorkers:
         items = list(raw)
     else:
         raise PoolSettlementError("workers payload must be a JSON object or array")
+    if len(items) > MAX_WORKERS_PER_PAYLOAD:
+        raise PoolSettlementError("workers payload has too many entries")
 
     heartbeats: list[MinerHeartbeat] = []
     skipped = 0
@@ -386,8 +393,11 @@ class PoolSettlementService:
             try:
                 parsed_workers = parse_workers_payload(workers_payload)
                 workers_skipped = parsed_workers.skipped
+                capacity_check = getattr(self._registry, "check_pool_capacity", None)
+                if callable(capacity_check):
+                    await capacity_check(validated_pool, len(parsed_workers.heartbeats))
                 for heartbeat in parsed_workers.heartbeats:
-                    await self._registry.touch(heartbeat)
+                    await self._registry.touch(heartbeat, pool_id=validated_pool)
                     workers_settled += 1
             except Exception as exc:
                 logger.warning(
@@ -424,14 +434,17 @@ class PoolSettlementService:
         return target.name
 
     async def _fetch_json(self, url: str) -> object:
+        payload = bytearray()
         try:
-            response = await self._client.get(url)
-            response.raise_for_status()
+            async with self._client.stream("GET", url) as response:
+                response.raise_for_status()
+                async for chunk in response.aiter_bytes():
+                    if len(payload) + len(chunk) > MAX_SETTLEMENT_PAYLOAD_BYTES:
+                        raise PoolSettlementError(f"payload too large from {url}")
+                    payload.extend(chunk)
         except httpx.HTTPError as exc:
             raise PoolSettlementError(f"failed to fetch {url}: {exc}") from exc
-        if len(response.content) > MAX_SETTLEMENT_PAYLOAD_BYTES:
-            raise PoolSettlementError(f"payload too large from {url}")
         try:
-            return response.json()
+            return json.loads(payload)
         except ValueError as exc:
             raise PoolSettlementError(f"non-JSON response from {url}") from exc

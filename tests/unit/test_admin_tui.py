@@ -136,6 +136,7 @@ class FakePools:
         host: str,
         port: int,
         hidden: bool,
+        secret_hash: str | None = None,
     ) -> PoolRegistrationOutcome:
         self.add_calls.append(
             {
@@ -144,6 +145,7 @@ class FakePools:
                 "host": host,
                 "port": port,
                 "hidden": hidden,
+                "secret_hash": secret_hash,
             }
         )
         if any(pool.identifier == identifier for pool in self.summaries):
@@ -162,6 +164,7 @@ class FakePools:
                 connections=0,
                 lastsync=None,
                 disabled=False,
+                secret_configured=secret_hash is not None,
             )
         )
         return PoolRegistrationOutcome.CREATED
@@ -439,15 +442,15 @@ async def test_tui_adds_removes_and_logs_out_pools() -> None:
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         await _command(app, pilot, 'pool-add pool-2 "Pool Two" 127.0.0.1 2812 yes')
-        assert pools.add_calls == [
-            {
-                "identifier": "pool-2",
-                "name": "Pool Two",
-                "host": "127.0.0.1",
-                "port": 2812,
-                "hidden": True,
-            }
-        ]
+        assert len(pools.add_calls) == 1
+        added = pools.add_calls[0]
+        assert added["identifier"] == "pool-2"
+        assert added["name"] == "Pool Two"
+        assert added["host"] == "127.0.0.1"
+        assert added["port"] == 2812
+        assert added["hidden"] is True
+        assert str(added["secret_hash"]).startswith("sha256$")
+        assert "Pool secret (shown once):" in _console_text(app)
         table = app.query_one("#connections-table", DataTable)
         assert table.row_count == 2
 

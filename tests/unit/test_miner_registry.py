@@ -33,8 +33,14 @@ class FakeRepository:
         *,
         last_seen: datetime,
         expires_at: datetime,
+        pool_id: str | None = None,
     ) -> None:
+        del pool_id
         self.upsert_calls.append((heartbeat, last_seen, expires_at))
+
+    async def count_active_for_pool(self, pool_id: str, *, now: datetime) -> int:
+        del pool_id, now
+        return 0
 
     async def delete_expired(self, *, now: datetime) -> tuple[str, ...]:
         self.delete_calls.append(now)

@@ -101,7 +101,7 @@ async def test_credit_pool_rewards_inserts_transaction_then_updates_balance() ->
     assert len(connection.calls) == 6
     insert_query, insert_args = connection.calls[2]
     assert "INSERT INTO transactions" in insert_query
-    assert "SELECT $1, $2, 'reward', $3, $4" in insert_query
+    assert "SELECT $1, $2, 'reward', $3, $4, $5" in insert_query
     assert "WHERE EXISTS (SELECT 1 FROM users WHERE username = $1)" in insert_query
     assert "ON CONFLICT (idempotency_key) DO NOTHING" in insert_query
     assert insert_args == (
@@ -109,6 +109,7 @@ async def test_credit_pool_rewards_inserts_transaction_then_updates_balance() ->
         Decimal("1.5"),
         "pool reward Pool One batch batch-1",
         "pool-1:batch-1:e1",
+        "pool-1",
     )
     update_query, update_args = connection.calls[3]
     assert "UPDATE users" in update_query

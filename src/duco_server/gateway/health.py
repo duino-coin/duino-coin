@@ -9,6 +9,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from ipaddress import IPv4Network, IPv6Network, ip_address
 from typing import Final
 from urllib.parse import parse_qs, urlsplit
 
@@ -24,7 +25,9 @@ MAX_REQUEST_LINE_BYTES: Final = 8192
 MAX_HEADER_BYTES: Final = 16384
 MAX_REQUEST_BODY_BYTES: Final = 8 * 1024 * 1024
 REQUEST_TIMEOUT_SECONDS: Final = 5.0
+REQUEST_TOTAL_TIMEOUT_SECONDS: Final = 30.0
 EXTRA_HANDLER_TIMEOUT_SECONDS: Final = 20.0
+MAX_CONCURRENT_CONNECTIONS: Final = 256
 HEALTH_RATE_CAPACITY: Final = 120
 HEALTH_RATE_REFILL_PER_SECOND: Final = 2.0
 HEALTH_RATE_MAX_ENTRIES: Final = 2048
@@ -51,6 +54,7 @@ class HttpRequest:
     query: dict[str, str]
     headers: dict[str, str]
     body: bytes
+    client_ip: str = "unknown"
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +114,7 @@ class HealthServer:
         metrics: Metrics | None = None,
         extra_handler: ExtraHttpHandler | None = None,
         metrics_token: SecretStr | None = None,
+        trusted_proxy_networks: tuple[IPv4Network | IPv6Network, ...] = (),
     ) -> None:
         if (
             not host
@@ -125,7 +130,9 @@ class HealthServer:
         self._metrics = metrics
         self._extra_handler = extra_handler
         self._metrics_token = metrics_token
+        self._trusted_proxy_networks = trusted_proxy_networks
         self._rate_limiter = _HealthRateLimiter()
+        self._active_connections = 0
         self._server: asyncio.AbstractServer | None = None
 
     @property
@@ -161,11 +168,26 @@ class HealthServer:
         server.close()
         await server.wait_closed()
 
+    def _is_trusted_proxy(self, peer_ip: str) -> bool:
+        if not self._trusted_proxy_networks or peer_ip == "unknown":
+            return False
+        try:
+            address = ip_address(peer_ip)
+        except ValueError:
+            return False
+        return any(address in network for network in self._trusted_proxy_networks)
+
     async def _handle_client(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        if self._active_connections >= MAX_CONCURRENT_CONNECTIONS:
+            writer.close()
+            with contextlib.suppress(ConnectionError, OSError):
+                await writer.wait_closed()
+            return
+        self._active_connections += 1
         try:
             peer = writer.get_extra_info("peername")
             client_ip = (
@@ -173,7 +195,10 @@ class HealthServer:
                 if isinstance(peer, tuple) and peer and isinstance(peer[0], str)
                 else "unknown"
             )
-            response = await self._process_request(reader, client_ip=client_ip)
+            response = await asyncio.wait_for(
+                self._process_request(reader, client_ip=client_ip),
+                timeout=REQUEST_TOTAL_TIMEOUT_SECONDS,
+            )
             writer.write(response)
             await writer.drain()
         except (TimeoutError, ConnectionError, ValueError, asyncio.IncompleteReadError):
@@ -181,6 +206,7 @@ class HealthServer:
         except Exception:
             logger.exception("health request failed")
         finally:
+            self._active_connections -= 1
             writer.close()
             with contextlib.suppress(ConnectionError, OSError):
                 await writer.wait_closed()
@@ -223,7 +249,13 @@ class HealthServer:
             for key, values in parse_qs(split_target.query, keep_blank_values=True).items()
             if values
         }
-        if path in ("/healthz", "/readyz") and not self._rate_limiter.allow(client_ip):
+        effective_ip = client_ip
+        if self._is_trusted_proxy(client_ip):
+            forwarded = headers.get("x-forwarded-for", "")
+            parts = [part.strip() for part in forwarded.split(",") if part.strip()]
+            if parts:
+                effective_ip = parts[-1]
+        if path in ("/healthz", "/readyz") and not self._rate_limiter.allow(effective_ip):
             return _response(429, "too many requests\n")
         body = b""
         if "content-length" in headers:
@@ -253,6 +285,7 @@ class HealthServer:
                             query=query,
                             headers=headers,
                             body=body,
+                            client_ip=effective_ip,
                         )
                     ),
                     timeout=EXTRA_HANDLER_TIMEOUT_SECONDS,

@@ -97,6 +97,7 @@ class FakePools:
         host: str,
         port: int,
         hidden: bool,
+        secret_hash: str | None = None,
     ) -> PoolRegistrationOutcome:
         self.add_calls.append(
             {
@@ -105,6 +106,7 @@ class FakePools:
                 "host": host,
                 "port": port,
                 "hidden": hidden,
+                "secret_hash": secret_hash,
             }
         )
         return self.add_outcome
@@ -184,7 +186,7 @@ async def test_ban_account_revokes_live_sessions() -> None:
     assert sessions.revoked == ["alice"]
 
 
-async def test_ban_missing_account_does_not_revoke_sessions() -> None:
+async def test_ban_missing_account_still_revokes_before_checking_user() -> None:
     users = FakeUsers(set_ban_result=False)
     sessions = FakeSessions(counts={"alice": 2})
     service, _, _, _ = _service(users=users, sessions=sessions)
@@ -192,7 +194,7 @@ async def test_ban_missing_account_does_not_revoke_sessions() -> None:
     result = await service.ban_account("alice", reason="abuse")
 
     assert result == BanActionResult(updated=False)
-    assert sessions.revoked == []
+    assert sessions.revoked == ["alice"]
 
 
 async def test_unban_account_updates_without_revoking_sessions() -> None:
@@ -243,7 +245,7 @@ async def test_add_pool_validates_and_delegates() -> None:
     pools = FakePools()
     service, _, _, _ = _service(pools=pools)
 
-    outcome = await service.add_pool(
+    result = await service.add_pool(
         identifier="pool-1",
         name=" Pool One ",
         host=" pool.example ",
@@ -251,7 +253,8 @@ async def test_add_pool_validates_and_delegates() -> None:
         hidden=True,
     )
 
-    assert outcome is PoolRegistrationOutcome.CREATED
+    assert result.outcome is PoolRegistrationOutcome.CREATED
+    assert result.secret is not None
     assert pools.add_calls == [
         {
             "identifier": "pool-1",
@@ -259,8 +262,10 @@ async def test_add_pool_validates_and_delegates() -> None:
             "host": "pool.example",
             "port": 2811,
             "hidden": True,
+            "secret_hash": pools.add_calls[0]["secret_hash"],
         }
     ]
+    assert str(pools.add_calls[0]["secret_hash"]).startswith("sha256$")
 
     with pytest.raises(InvalidPoolPortError):
         await service.add_pool(

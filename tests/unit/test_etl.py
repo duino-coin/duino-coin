@@ -338,6 +338,21 @@ def test_sync_legacy_files_copies_and_validates_moderation_files(tmp_path: Path)
     assert not (target / "config" / "notices" / "bad.json").exists()
 
 
+def test_legacy_etl_rewrites_pool_reward_memo_identifiers(tmp_path: Path) -> None:
+    etl = LegacyEtl(FakeDatabase(), tmp_path)  # type: ignore[arg-type]
+    etl._pool_names = {"secret-pool-id": "Pool One"}
+
+    assert (
+        etl._sanitize_transaction_memo("pool reward secret-pool-id batch batch-1")
+        == "pool reward Pool One batch batch-1"
+    )
+    assert (
+        etl._sanitize_transaction_memo("pool reward unknown-id batch batch-2")
+        == "pool reward unknown batch batch-2"
+    )
+    assert etl._sanitize_transaction_memo("thanks") == "thanks"
+
+
 async def test_legacy_etl_refuses_non_empty_users_without_overwrite(tmp_path: Path) -> None:
     legacy_dir = _build_legacy_dir(tmp_path)
     database = FakeDatabase()

@@ -446,7 +446,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 async def run_backup_worker(args: argparse.Namespace) -> int:
     """Run one backup or the periodic scheduler using environment defaults."""
+    from duco_server.config import get_admin_settings
+
     settings = get_backup_settings()
+    admin_settings = get_admin_settings()
     tool = BackupTool(args.tool) if args.tool is not None else BackupTool(settings.backup_tool)
     worker = BackupWorker(
         tool=tool,
@@ -455,7 +458,7 @@ async def run_backup_worker(args: argparse.Namespace) -> int:
         pgdata=args.pgdata if args.pgdata is not None else settings.backup_pgdata,
         binary=args.binary if args.binary is not None else settings.backup_binary,
         interval_seconds=args.interval,
-        database_url=os.environ.get("DATABASE_URL"),
+        database_url=admin_settings.database_url,
         backup_dir=Path(settings.backup_dir),
         retention_days=settings.backup_retention_days,
     )

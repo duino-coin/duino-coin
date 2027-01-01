@@ -88,8 +88,9 @@ async def test_upsert_session_inserts_parameterized_row() -> None:
     query, args = connection.execute_calls[0]
     assert query.startswith("INSERT INTO miner_sessions (")
     assert "ON CONFLICT (threadid) DO UPDATE SET" in query
-    placeholders = ", ".join(f"${index}" for index in range(1, 22))
+    placeholders = ", ".join(f"${index}" for index in range(1, 23))
     assert placeholders in query
+    assert "WHERE miner_sessions.pool_id IS NOT DISTINCT FROM EXCLUDED.pool_id" in query
     assert isinstance(args[0], UUID)
     assert args[1:] == (
         "thread-1",
@@ -112,6 +113,7 @@ async def test_upsert_session_inserts_parameterized_row() -> None:
         IPv4Address("127.0.0.1"),
         last_seen,
         expires_at,
+        None,
     )
 
 

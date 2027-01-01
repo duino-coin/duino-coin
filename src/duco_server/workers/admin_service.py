@@ -13,6 +13,8 @@ import psutil
 from duco_server.domain.accounts import validate_username
 from duco_server.domain.pools import (
     build_pool_registration_request,
+    generate_pool_secret,
+    hash_pool_secret,
     validate_pool_identifier,
 )
 from duco_server.gateway.sessions import SessionStore
@@ -99,6 +101,14 @@ class BanActionResult:
 
     updated: bool
     revoked_sessions: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class PoolAddResult:
+    """Outcome of adding a pool plus the one-time generated pool secret."""
+
+    outcome: PoolRegistrationOutcome
+    secret: str | None = None
 
 
 class AdminService:
@@ -282,17 +292,10 @@ class AdminService:
         reason: str,
         actor: str = "admin-tui",
     ) -> BanActionResult:
-        """Ban an account and revoke its sessions so the live gateway rejects it."""
+        """Revoke sessions first, then ban so no live session survives a failure."""
         validated = validate_username(username)
-        updated = await self._users.set_ban(
-            validated,
-            banned=True,
-            reason=reason,
-            actor=actor,
-        )
-        if not updated:
-            return BanActionResult(updated=False)
         last_error: Exception | None = None
+        revoked = 0
         for attempt in range(3):
             try:
                 revoked = await self._sessions.revoke_user_sessions(validated)
@@ -303,9 +306,15 @@ class AdminService:
                 if attempt < 2:
                     await asyncio.sleep(0.05)
         if last_error is not None:
-            raise RuntimeError(
-                "account banned but failed to revoke active sessions"
-            ) from last_error
+            raise RuntimeError("failed to revoke active sessions before ban") from last_error
+        updated = await self._users.set_ban(
+            validated,
+            banned=True,
+            reason=reason,
+            actor=actor,
+        )
+        if not updated:
+            return BanActionResult(updated=False)
         return BanActionResult(updated=True, revoked_sessions=revoked)
 
     async def unban_account(
@@ -340,8 +349,8 @@ class AdminService:
         host: str,
         port: int,
         hidden: bool = False,
-    ) -> PoolRegistrationOutcome:
-        """Validate and register a pool in the live pool list."""
+    ) -> PoolAddResult:
+        """Validate and register a pool with a generated per-pool secret."""
         request = build_pool_registration_request(
             identifier=identifier,
             name=name,
@@ -349,12 +358,18 @@ class AdminService:
             port=port,
             hidden=hidden,
         )
-        return await self._pools.add_pool(
+        secret = generate_pool_secret()
+        outcome = await self._pools.add_pool(
             identifier=request.identifier,
             name=request.name,
             host=request.host,
             port=request.port,
             hidden=request.hidden,
+            secret_hash=hash_pool_secret(secret),
+        )
+        return PoolAddResult(
+            outcome=outcome,
+            secret=secret if outcome is PoolRegistrationOutcome.CREATED else None,
         )
 
     async def remove_pool(self, identifier: str) -> bool:

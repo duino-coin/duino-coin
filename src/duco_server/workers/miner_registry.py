@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MINER_TTL_SECONDS: Final = 120
 DEFAULT_SWEEP_INTERVAL_SECONDS: Final = 60.0
+MAX_MINER_SESSIONS_PER_POOL: Final = 50_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,11 +42,19 @@ class MinerRegistryWorker:
         if self.interval_seconds <= 0:
             raise ValueError("miner sweep interval must be positive")
 
+    async def check_pool_capacity(self, pool_id: str, incoming: int) -> None:
+        """Reject a settlement batch that would exceed the pool's active miner quota."""
+        now = self.clock()
+        existing = await self.repository.count_active_for_pool(pool_id, now=now)
+        if existing + incoming > MAX_MINER_SESSIONS_PER_POOL:
+            raise RuntimeError("pool active miner session quota exceeded")
+
     async def touch(
         self,
         heartbeat: MinerHeartbeat,
         *,
         ttl_seconds: int | None = None,
+        pool_id: str | None = None,
     ) -> datetime:
         """Persist a miner heartbeat and cache it in Redis with a TTL."""
         ttl = self.ttl_seconds if ttl_seconds is None else ttl_seconds
@@ -57,6 +66,7 @@ class MinerRegistryWorker:
             heartbeat,
             last_seen=now,
             expires_at=expires_at,
+            pool_id=pool_id,
         )
         payload = _cache_payload(heartbeat, last_seen=now, expires_at=expires_at)
         try:

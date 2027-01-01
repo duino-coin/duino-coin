@@ -40,6 +40,7 @@ TRONSCAN_ACCOUNT_URL: Final = (
 TRONSCAN_WDUCO_CONTRACT: Final = "TWYaXdxA12JywrUdou3PFD1fvx2PWjqK9U"
 TRON_BALANCE_DIVISOR: Final = Decimal("100000")
 MAX_PRICE_THRESHOLD: Final = Decimal("0.001")
+MAX_PRICE_RESPONSE_BYTES: Final = 1024 * 1024
 
 _CHAIN_ASSET_MAP: Final = {
     "bsc": "pancake",
@@ -184,13 +185,11 @@ class DucoPriceFetcher:
         return prices
 
     async def _get_required_json(self, url: str) -> object:
-        response = await self._client.get(url)
-        response.raise_for_status()
+        payload = await self._read_bounded(url, None)
         try:
-            parsed: object = response.json()
+            return json.loads(payload)
         except ValueError as exc:
             raise PriceFetchError(f"non-JSON response from {url}") from exc
-        return parsed
 
     async def _get_optional_json(
         self,
@@ -199,13 +198,26 @@ class DucoPriceFetcher:
         headers: dict[str, str] | None = None,
     ) -> object | None:
         try:
-            response = await self._client.get(url, headers=headers)
-            response.raise_for_status()
-            parsed: object = response.json()
+            payload = await self._read_bounded(url, headers)
+            parsed: object = json.loads(payload)
             return parsed
-        except (httpx.HTTPError, ValueError) as exc:
+        except (httpx.HTTPError, ValueError, PriceFetchError) as exc:
             logger.warning("optional price source failed: %s: %s", url, exc)
             return None
+
+    async def _read_bounded(
+        self,
+        url: str,
+        headers: dict[str, str] | None,
+    ) -> bytes:
+        payload = bytearray()
+        async with self._client.stream("GET", url, headers=headers) as response:
+            response.raise_for_status()
+            async for chunk in response.aiter_bytes():
+                if len(payload) + len(chunk) > MAX_PRICE_RESPONSE_BYTES:
+                    raise PriceFetchError(f"price response too large from {url}")
+                payload.extend(chunk)
+        return bytes(payload)
 
     def _load_chain_prices(self) -> dict[str, Decimal]:
         if self._chain_prices_path is None:

@@ -307,7 +307,10 @@ async def run_backup_restore_check_task(
         backup_dir=Path(settings.backup_dir),
         retention_days=settings.backup_retention_days,
     )
-    return await worker.verify_restore()
+    outcome = await worker.verify_restore()
+    if outcome is None or not getattr(outcome, "succeeded", True):
+        raise RuntimeError("scheduled backup restore verification failed")
+    return outcome
 
 
 async def run_alt_ip_check_task(

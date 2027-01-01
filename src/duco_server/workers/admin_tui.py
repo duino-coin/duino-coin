@@ -711,17 +711,19 @@ class AdminTuiApp(App[None]):
             self._write_console("[red]Port must be an integer[/]")
             return
         hidden = len(args) == 5 and args[4].lower() in {"1", "true", "yes"}
-        outcome = await self._service.add_pool(
+        added = await self._service.add_pool(
             identifier=identifier,
             name=name,
             host=host,
             port=port,
             hidden=hidden,
         )
-        if outcome is PoolRegistrationOutcome.ALREADY_EXISTS:
+        if added.outcome is PoolRegistrationOutcome.ALREADY_EXISTS:
             self._write_console(f"[red]Pool already exists:[/] {escape(identifier)}")
             return
         self._write_console(f"[green]Added pool[/] {escape(identifier)}")
+        if added.secret:
+            self._write_console(f"[yellow]Pool secret (shown once):[/] {escape(added.secret)}")
         await self._refresh_all()
 
     async def _cmd_pool_remove(self, args: list[str]) -> None:

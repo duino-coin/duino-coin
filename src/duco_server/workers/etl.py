@@ -8,6 +8,7 @@ import base64
 import json
 import logging
 import os
+import re
 import sqlite3
 import tempfile
 from collections import Counter
@@ -263,6 +264,7 @@ class LegacyEtl:
         self._overwrite = overwrite
         self.report = EtlReport()
         self._valid_usernames: set[str] = set()
+        self._pool_names: dict[str, str] = {}
 
     def _exists(self, relative: str) -> bool:
         return (self._legacy_dir / relative).is_file()
@@ -273,6 +275,7 @@ class LegacyEtl:
         if unknown:
             raise ValueError(f"unknown ETL tables: {', '.join(sorted(unknown))}")
         self._valid_usernames = self._load_usernames()
+        self._pool_names = self._load_pool_names()
         handlers = {
             "users": self.sync_users,
             "blocks": self.sync_blocks,
@@ -315,6 +318,36 @@ class LegacyEtl:
             }
         finally:
             connection.close()
+
+    def _load_pool_names(self) -> dict[str, str]:
+        path = self._legacy_dir / "config" / "pools_database.db"
+        if not path.is_file():
+            return {}
+        try:
+            connection = _open_sqlite(path)
+            try:
+                rows = connection.execute("SELECT identifier, name FROM PoolList").fetchall()
+            finally:
+                connection.close()
+        except sqlite3.Error:
+            return {}
+        names: dict[str, str] = {}
+        for row in rows:
+            identifier = _decode_text(row["identifier"])
+            name = _decode_text(row["name"]).strip()
+            if identifier and name:
+                names[identifier] = name
+        return names
+
+    def _sanitize_transaction_memo(self, memo: str | None) -> str | None:
+        if not memo:
+            return memo
+        match = re.match(r"^pool reward ([A-Za-z0-9_.-]{1,64}) batch ", memo)
+        if match is None:
+            return memo
+        identifier = match.group(1)
+        pool_name = self._pool_names.get(identifier, "unknown")
+        return "pool reward " + pool_name + " batch " + memo[match.end() :]
 
     async def _write_table(
         self,
@@ -636,7 +669,9 @@ class LegacyEtl:
         else:
             kind = "transfer"
             delta = -amount
-        memo = _optional_text(row["memo"], none_strings=frozenset({"None", ""}))
+        memo = self._sanitize_transaction_memo(
+            _optional_text(row["memo"], none_strings=frozenset({"None", ""}))
+        )
         return (
             ts,
             username,

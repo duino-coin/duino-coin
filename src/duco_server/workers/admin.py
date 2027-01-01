@@ -165,6 +165,23 @@ async def execute_command(
         return 0
 
     if args.command == "ban":
+        if sessions is not None:
+            last_error: Exception | None = None
+            for attempt in range(3):
+                try:
+                    await sessions.revoke_user_sessions(username)
+                    last_error = None
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    if attempt < 2:
+                        await asyncio.sleep(0.05)
+            if last_error is not None:
+                output(
+                    f"Failed to revoke active sessions for {username}; user was not banned: "
+                    f"{last_error}"
+                )
+                return 1
         try:
             updated = await users.set_ban(
                 username,
@@ -178,20 +195,6 @@ async def execute_command(
         if not updated:
             output(f"User not found: {username}")
             return 1
-        if sessions is not None:
-            last_error: Exception | None = None
-            for attempt in range(3):
-                try:
-                    await sessions.revoke_user_sessions(username)
-                    last_error = None
-                    break
-                except Exception as exc:
-                    last_error = exc
-                    if attempt < 2:
-                        await asyncio.sleep(0.05)
-            if last_error is not None:
-                output(f"Banned {username} but failed to revoke active sessions: {last_error}")
-                return 1
         output(f"Banned {username}")
         return 0
 

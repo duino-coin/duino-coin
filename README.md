@@ -267,10 +267,13 @@ Pool secrets and settlement changes:
   `X-Pool-Secret`. New pools registered with `PoolLoginAdd` must include `secret`
   (32-256 characters).
 - Migrated `POST /pool_sync/` uploads must also send `batch_id` plus `X-Pool-Nonce`
-  and `X-Pool-Signature` = HMAC-SHA256(pool secret, `identifier\nbatch_id\nnonce\n` +
-  newline-separated query values `name\nport\nblockIncrease\ncpu\nram\nconnections\n` +
-  rewards bytes + `\n` + workers bytes); each nonce is accepted once and released if
-  settlement fails.
+  and `X-Pool-Signature` = HMAC-SHA256(pool secret, `POST\nidentifier\nbatch_id\nnonce\n`
+  + newline-separated query values `name\nport\nblockIncrease\ncpu\nram\nconnections\n`
+  + rewards bytes + `\n` + workers bytes); each nonce is accepted once and released if
+  settlement fails. Migrated `GET /pool_sync/` requires the same nonce/signature with
+  `GET`, empty `batch_id`, rewards and workers.
+- TUI `pool-add` creates the pool with a generated secret and prints it once; new pools
+  never use legacy identifier authentication.
 - Migrated pools use HTTPS for server-initiated settlement (a host without scheme
   defaults to `https://`; explicit `http://` is rejected).
 - Legacy `{"username": amount}` reward uploads require an explicit `batch_id`
@@ -289,20 +292,26 @@ Pool secrets and settlement changes:
 Backups: `BACKUP_TOOL=pg_dump` runs `pg_dump --format=custom` into `BACKUP_DIR`
 with the database password passed via `PGPASSWORD` (never in argv or job results);
 old dumps are pruned after `BACKUP_RETENTION_DAYS` (default 14). Compose mounts
-`backup_data:/backups` and installs `postgresql-client`; restore verification runs
-`pg_restore --list` on the newest dump. `pgbackrest` and `wal-g` remain supported
-when configured with their normal repository settings.
+`backup_data:/backups` and installs `postgresql-client`; the image prepares `/backups`
+owned by the worker user, and the restore-check task raises on failure. Restore
+verification runs `pg_restore --list` on the newest dump. `pgbackrest` and `wal-g`
+remain supported when configured with their normal repository settings.
 
 Legacy ETL refuses to import into a non-empty `users` table unless `--overwrite` is
 passed; use `--overwrite` only for an intentional re-import, then compare the reported
 balance total; overwrite preserves an existing email if another target user already
-uses it. Exported SQLite read-models redact password hashes (unmatchable `!locked!`
-placeholder), miner PINs, gift-card keys, transaction IPs and alt-account IPs using
-the keyed pseudonym derived from the database password, and write sensitive files with
-mode 0600 while public feeds/charts remain world-readable. Set
-`EXPORTER_LEGACY_COMPAT=true` only if the legacy app still needs raw gift-card keys or
-alt-account IPs. `admin pools` masks identifiers of legacy-auth pools unless
-`--show-legacy-identifiers` is passed.
+uses it. ETL also rewrites legacy `pool reward <identifier> batch ...` memos to pool
+names before insertion. Exported SQLite read-models redact password hashes
+(unmatchable `!locked!` placeholder), miner PINs, gift-card keys, transaction IPs and
+alt-account IPs using the keyed pseudonym derived from the database password, and write
+sensitive files with mode 0600 while public feeds/charts remain world-readable. Existing
+old `transactions.db` files without the `redacted_v2` schema marker are rebuilt once;
+the public `transactions.json` watermark is only advanced after both the SQLite and JSON
+writes succeed. Set `EXPORTER_LEGACY_COMPAT=true` only if the legacy app still needs raw
+gift-card keys or alt-account IPs. `admin pools` masks identifiers of legacy-auth pools
+unless `--show-legacy-identifiers` is passed. Miner session upserts are scoped by
+reporting pool (`miner_sessions.pool_id`) with a per-pool active quota, and the reward
+daily total uses an indexed `transactions.pool_id` column (migration `0007`).
 
 ## REST API contract test
 

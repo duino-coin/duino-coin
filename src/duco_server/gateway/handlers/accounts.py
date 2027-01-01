@@ -209,6 +209,7 @@ class AccountHandler:
             )
 
         new_password_hash: str | None = None
+        sessions_revoked = False
         for _ in range(MAX_PASSWORD_CHANGE_ATTEMPTS):
             record = await self._users.get_auth_record(session.username)
             if record is None:
@@ -236,12 +237,7 @@ class AccountHandler:
             if new_password_hash is None:
                 new_password_hash = await asyncio.to_thread(hash_password, new_password)
 
-            updated = await self._users.replace_password_hash(
-                session.username,
-                new_password_hash,
-                expected_password_hash=record.password_hash,
-            )
-            if updated:
+            if not sessions_revoked:
                 revoke_others = getattr(self._sessions, "revoke_other_sessions", None)
                 if callable(revoke_others) and session_token:
                     last_error: Exception | None = None
@@ -256,8 +252,16 @@ class AccountHandler:
                                 await asyncio.sleep(0.05)
                     if last_error is not None:
                         raise RuntimeError(
-                            "password changed but failed to revoke other sessions"
+                            "failed to revoke other sessions before password change"
                         ) from last_error
+                sessions_revoked = True
+
+            updated = await self._users.replace_password_hash(
+                session.username,
+                new_password_hash,
+                expected_password_hash=record.password_hash,
+            )
+            if updated:
                 return ChangePasswordResult(
                     status=ChangePasswordStatus.OK,
                     response=CHGP_OK_RESPONSE,
