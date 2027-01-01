@@ -7,7 +7,13 @@ from enum import StrEnum
 from ipaddress import IPv4Address, IPv6Address
 from secrets import token_hex
 
-from duco_server.domain.pools import PoolRewardBatch, reward_idempotency_key
+from duco_server.domain.pools import (
+    MAX_POOL_DAILY_REWARD,
+    PoolDisabledError,
+    PoolRewardBatch,
+    PoolRewardCapError,
+    reward_idempotency_key,
+)
 from duco_server.infra.db import Database
 
 TX_HASH_BYTES = 20
@@ -186,7 +192,31 @@ class TransactionRepository:
         # Public memos must never contain the pool identifier (it is a credential).
         memo = f"pool reward {pool_name} batch {batch.batch_id}"
         ordered_entries = sorted(batch.entries, key=lambda item: (item.username, item.entry_id))
+        batch_total = sum((entry.amount for entry in ordered_entries), Decimal(0))
         async with self._database.transaction() as connection:
+            await connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1))",
+                pool_id,
+            )
+            enabled = await connection.fetchval(
+                "SELECT NOT disabled FROM pools WHERE identifier = $1 FOR SHARE",
+                pool_id,
+            )
+            if enabled is not True:
+                raise PoolDisabledError("pool is disabled or missing")
+            today_total = Decimal(
+                str(
+                    await connection.fetchval(
+                        "SELECT COALESCE(SUM(delta), 0) FROM transactions "
+                        "WHERE kind = 'reward' "
+                        "AND left(idempotency_key, length($1) + 1) = $1 || ':' "
+                        "AND ts >= date_trunc('day', now())",
+                        pool_id,
+                    )
+                )
+            )
+            if today_total + batch_total > MAX_POOL_DAILY_REWARD:
+                raise PoolRewardCapError("pool daily reward cap exceeded")
             for entry in ordered_entries:
                 key = reward_idempotency_key(pool_id, batch.batch_id, entry.entry_id)
                 inserted = await connection.fetchval(

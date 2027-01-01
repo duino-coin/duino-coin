@@ -46,9 +46,18 @@ class InvalidRewardBatchError(ValueError):
 
 
 POOL_SIGNATURE_PATTERN: Final = r"^[0-9a-fA-F]{64}$"
-POOL_SECRET_PATTERN: Final = r"^[A-Za-z0-9_.~-]{16,256}$"  # noqa: S105
+POOL_SECRET_PATTERN: Final = r"^[A-Za-z0-9_.~-]{32,256}$"  # noqa: S105
 MAX_REWARD_AMOUNT: Final = Decimal("1000")
 MAX_REWARD_BATCH_TOTAL: Final = Decimal("100000")
+MAX_POOL_DAILY_REWARD: Final = Decimal("100000")
+
+
+class PoolRewardCapError(RuntimeError):
+    """Pool exceeded the daily reward cap."""
+
+
+class PoolDisabledError(RuntimeError):
+    """Pool is disabled or missing during settlement."""
 
 
 def generate_pool_secret() -> str:

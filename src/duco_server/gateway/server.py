@@ -148,21 +148,17 @@ class GatewayServer:
         """Start listening for protocol connections."""
         if self._server is not None:
             raise RuntimeError("gateway server is already started")
+        start_kwargs: dict[str, object] = {
+            "host": self._host,
+            "port": self._port,
+            "limit": MAX_LINE_BYTES + 2,
+        }
         if self._ssl_context is not None:
-            self._server = await asyncio.start_server(
-                self._on_client_connected,
-                host=self._host,
-                port=self._port,
-                limit=MAX_LINE_BYTES + 2,
-                ssl=self._ssl_context,
-            )
-        else:
-            self._server = await asyncio.start_server(
-                self._on_client_connected,
-                host=self._host,
-                port=self._port,
-                limit=MAX_LINE_BYTES + 2,
-            )
+            start_kwargs["ssl"] = self._ssl_context
+        self._server = await asyncio.start_server(
+            self._on_client_connected,
+            **start_kwargs,  # type: ignore[arg-type]
+        )
         return self._server
 
     async def serve_forever(self) -> None:
@@ -442,9 +438,13 @@ class GatewayServer:
             )
             return _DispatchResult(response=send_result.response)
         if isinstance(command, UserExistsCommand):
-            return _DispatchResult(response=await self._history.handle_user_exists(command))
+            return _DispatchResult(
+                response=await self._history.handle_user_exists(command, ip_addr=ip_addr)
+            )
         if isinstance(command, TransactionsCommand):
-            return _DispatchResult(response=await self._history.handle_transactions(command))
+            return _DispatchResult(
+                response=await self._history.handle_transactions(command, ip_addr=ip_addr)
+            )
         if isinstance(command, PoolLoginCommand):
             login_result = await self._pools.handle_login(command, ip_addr=ip_addr)
             return _DispatchResult(

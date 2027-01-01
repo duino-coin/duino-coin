@@ -22,7 +22,9 @@ def upgrade() -> None:
         UPDATE transactions AS t
         SET memo = 'pool reward ' || p.name || ' batch ' || split_part(t.memo, ' batch ', 2)
         FROM pools AS p
-        WHERE t.memo LIKE 'pool reward ' || p.identifier || ' batch %'
+        WHERE left(t.memo, length('pool reward ' || p.identifier || ' batch '))
+              = 'pool reward ' || p.identifier || ' batch '
+          AND t.memo LIKE 'pool reward % batch %'
         """
     )
 

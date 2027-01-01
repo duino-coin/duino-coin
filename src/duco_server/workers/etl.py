@@ -346,8 +346,12 @@ class LegacyEtl:
         )
         if self._overwrite:
             query = (
-                insert_head + "ON CONFLICT (username) DO UPDATE SET "
-                "password_hash = EXCLUDED.password_hash, email = EXCLUDED.email, "
+                insert_head + "ON CONFLICT (username) DO UPDATE SET "  # noqa: S608
+                "password_hash = EXCLUDED.password_hash, "
+                "email = CASE WHEN EXCLUDED.email IS NOT NULL AND EXISTS ("
+                "SELECT 1 FROM users AS other WHERE lower(other.email) = lower(EXCLUDED.email) "
+                "AND other.username <> EXCLUDED.username) THEN users.email "
+                "ELSE EXCLUDED.email END, "
                 "balance = EXCLUDED.balance, created_at = EXCLUDED.created_at, "
                 "rig_verified = EXCLUDED.rig_verified, "
                 "rig_verified_at = EXCLUDED.rig_verified_at, "

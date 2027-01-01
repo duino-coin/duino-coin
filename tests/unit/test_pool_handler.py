@@ -93,6 +93,7 @@ class FakePools:
         host: str,
         port: int,
         hidden: bool,
+        secret_hash: str | None = None,
     ) -> PoolRegistrationOutcome:
         self.add_calls.append(
             {
@@ -101,6 +102,7 @@ class FakePools:
                 "host": host,
                 "port": port,
                 "hidden": hidden,
+                "secret_hash": secret_hash,
             }
         )
         return self.add_outcome
@@ -179,6 +181,7 @@ def _add_command(
             identifier=identifier,
             name="Pool One",
             hidden=True,
+            secret="pool-add-secret-0123456789abcdef",
         ),
     )
 
@@ -368,6 +371,7 @@ async def test_pool_login_add_verifies_hmac_signature() -> None:
         identifier=command.payload.identifier,
         name=command.payload.name,
         hidden=command.payload.hidden,
+        secret=command.payload.secret,
     )
     signed = PoolLoginAddPayload(**_sign_payload(unsigned, hmac_secret))
     handler, pools = _handler(
@@ -422,6 +426,25 @@ async def test_pool_logout_marks_pool_offline() -> None:
     assert unauthenticated != POOL_LOGOUT_OK_RESPONSE
 
 
+async def test_pool_login_add_requires_pool_secret() -> None:
+    handler, pools = _handler()
+    command = PoolLoginAddCommand(
+        password=POOL_SECRET,
+        payload=PoolLoginAddPayload(
+            host="pool.example",
+            port=2811,
+            identifier="pool-1",
+            name="Pool One",
+            hidden=True,
+        ),
+    )
+
+    response = await handler.handle_add(command)
+
+    assert response != POOL_LOGIN_OK_RESPONSE
+    assert pools.add_calls == []
+
+
 async def test_pool_login_add_is_disabled_without_configured_secret() -> None:
     handler, pools = _handler(pool_password=None)
 
@@ -470,15 +493,14 @@ async def test_pool_login_add_registers_pool() -> None:
     response = await handler.handle_add(_add_command())
 
     assert response == POOL_LOGIN_OK_RESPONSE
-    assert pools.add_calls == [
-        {
-            "identifier": "pool-1",
-            "name": "Pool One",
-            "host": "pool.example",
-            "port": 2811,
-            "hidden": True,
-        }
-    ]
+    assert len(pools.add_calls) == 1
+    added = pools.add_calls[0]
+    assert added["identifier"] == "pool-1"
+    assert added["name"] == "Pool One"
+    assert added["host"] == "pool.example"
+    assert added["port"] == 2811
+    assert added["hidden"] is True
+    assert str(added["secret_hash"]).startswith("sha256$")
 
 
 async def test_pool_login_add_reports_duplicate_identifier() -> None:
@@ -514,7 +536,7 @@ async def test_migrated_pool_login_requires_its_secret() -> None:
     from duco_server.domain.pools import hash_pool_secret
     from duco_server.infra.repos.pools import PoolAuthRecord
 
-    secret = "migrated-pool-secret-1234"
+    secret = "migrated-pool-secret-0123456789abcd"
 
     class MigratedPools(FakePools):
         async def get_pool_auth(self, identifier: str) -> PoolAuthRecord | None:
@@ -535,23 +557,25 @@ async def test_migrated_pool_login_requires_its_secret() -> None:
             identifier="pool-1",
             name="Pool One",
             version=4.0,
-            secret="wrong-secret-123456",
+            secret="wrong-secret-12345678901234567890",
         )
     )
     assert (await handler.handle_login(wrong)).response == POOL_AUTH_FAILED_RESPONSE
 
-    correct = PoolLoginCommand(
-        payload=PoolLoginPayload(
-            host="127.0.0.1",
-            port=2811,
-            identifier="pool-1",
-            name="Pool One",
-            version=4.0,
-            secret=secret,
-        )
+    correct_payload = PoolLoginPayload(
+        host="127.0.0.1",
+        port=2811,
+        identifier="pool-1",
+        name="Pool One",
+        version=4.0,
+        secret=secret,
     )
-    accepted = await handler.handle_login(correct)
+    unsigned_payload = PoolLoginPayload(**_sign_payload(correct_payload, secret))
+    accepted = await handler.handle_login(PoolLoginCommand(payload=unsigned_payload))
     assert accepted == PoolLoginResult(response=POOL_LOGIN_OK_RESPONSE, identifier="pool-1")
+
+    unsigned = PoolLoginCommand(payload=correct_payload)
+    assert (await handler.handle_login(unsigned)).response == POOL_INVALID_SIGNATURE_RESPONSE
 
 
 async def test_pool_management_is_rate_limited_per_ip() -> None:

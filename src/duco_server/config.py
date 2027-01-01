@@ -222,6 +222,7 @@ class AdminSettings(BaseSettings):
     exporter_public_dir: str = "."
     exporter_jailed_file: str = "config/jailed.txt"
     exporter_notices_dir: str | None = None
+    exporter_legacy_compat: bool = False
     log_file: str | None = None
     log_level: str = "INFO"
 
@@ -251,6 +252,7 @@ class BackupSettings(BaseSettings):
     backup_pgdata: str | None = None
     backup_binary: str | None = None
     backup_dir: str = "/backups"
+    backup_retention_days: int = 14
 
     @field_validator("backup_stanza")
     @classmethod
@@ -279,6 +281,13 @@ class BackupSettings(BaseSettings):
             or any(ord(char) < 32 or ord(char) == 127 for char in value)
         ):
             raise ValueError("backup directory must be a non-empty single line")
+        return value
+
+    @field_validator("backup_retention_days")
+    @classmethod
+    def _backup_retention_positive(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("backup retention days must be positive")
         return value
 
 

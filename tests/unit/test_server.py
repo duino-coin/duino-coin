@@ -214,11 +214,23 @@ class FakeHistory:
     user_exists_calls: list[UserExistsCommand] = field(default_factory=list)
     transactions_calls: list[TransactionsCommand] = field(default_factory=list)
 
-    async def handle_user_exists(self, command: UserExistsCommand) -> str:
+    async def handle_user_exists(
+        self,
+        command: UserExistsCommand,
+        *,
+        ip_addr: str | None = None,
+    ) -> str:
+        del ip_addr
         self.user_exists_calls.append(command)
         return self.user_exists_response
 
-    async def handle_transactions(self, command: TransactionsCommand) -> str:
+    async def handle_transactions(
+        self,
+        command: TransactionsCommand,
+        *,
+        ip_addr: str | None = None,
+    ) -> str:
+        del ip_addr
         self.transactions_calls.append(command)
         return self.transactions_response
 

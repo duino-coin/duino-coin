@@ -1,6 +1,14 @@
 {
 	layer4 {
 		:2806 {
+			@tls tls
+			route @tls {
+				tls
+				proxy {
+					proxy_protocol v1
+					upstream {$DUCO_GATEWAY_HOST:host.docker.internal}:2806
+				}
+			}
 			route {
 				proxy {
 					proxy_protocol v1
@@ -10,6 +18,14 @@
 		}
 
 		:2807 {
+			@tls tls
+			route @tls {
+				tls
+				proxy {
+					proxy_protocol v1
+					upstream {$DUCO_GATEWAY_HOST:host.docker.internal}:2807
+				}
+			}
 			route {
 				proxy {
 					proxy_protocol v1
@@ -19,6 +35,14 @@
 		}
 
 		:2808 {
+			@tls tls
+			route @tls {
+				tls
+				proxy {
+					proxy_protocol v1
+					upstream {$DUCO_GATEWAY_HOST:host.docker.internal}:2808
+				}
+			}
 			route {
 				proxy {
 					proxy_protocol v1
@@ -28,6 +52,14 @@
 		}
 
 		:2809 {
+			@tls tls
+			route @tls {
+				tls
+				proxy {
+					proxy_protocol v1
+					upstream {$DUCO_GATEWAY_HOST:host.docker.internal}:2809
+				}
+			}
 			route {
 				proxy {
 					proxy_protocol v1
@@ -37,6 +69,14 @@
 		}
 
 		:2810 {
+			@tls tls
+			route @tls {
+				tls
+				proxy {
+					proxy_protocol v1
+					upstream {$DUCO_GATEWAY_HOST:host.docker.internal}:2810
+				}
+			}
 			route {
 				proxy {
 					proxy_protocol v1
@@ -46,6 +86,14 @@
 		}
 
 		:2811 {
+			@tls tls
+			route @tls {
+				tls
+				proxy {
+					proxy_protocol v1
+					upstream {$DUCO_GATEWAY_HOST:host.docker.internal}:2811
+				}
+			}
 			route {
 				proxy {
 					proxy_protocol v1
@@ -55,6 +103,14 @@
 		}
 
 		:2812 {
+			@tls tls
+			route @tls {
+				tls
+				proxy {
+					proxy_protocol v1
+					upstream {$DUCO_GATEWAY_HOST:host.docker.internal}:2812
+				}
+			}
 			route {
 				proxy {
 					proxy_protocol v1
@@ -64,6 +120,14 @@
 		}
 
 		:2813 {
+			@tls tls
+			route @tls {
+				tls
+				proxy {
+					proxy_protocol v1
+					upstream {$DUCO_GATEWAY_HOST:host.docker.internal}:2813
+				}
+			}
 			route {
 				proxy {
 					proxy_protocol v1
@@ -73,6 +137,14 @@
 		}
 
 		:2814 {
+			@tls tls
+			route @tls {
+				tls
+				proxy {
+					proxy_protocol v1
+					upstream {$DUCO_GATEWAY_HOST:host.docker.internal}:2814
+				}
+			}
 			route {
 				proxy {
 					proxy_protocol v1
@@ -82,6 +154,14 @@
 		}
 
 		:2815 {
+			@tls tls
+			route @tls {
+				tls
+				proxy {
+					proxy_protocol v1
+					upstream {$DUCO_GATEWAY_HOST:host.docker.internal}:2815
+				}
+			}
 			route {
 				proxy {
 					proxy_protocol v1
@@ -89,6 +169,7 @@
 				}
 			}
 		}
+
 	}
 }
 

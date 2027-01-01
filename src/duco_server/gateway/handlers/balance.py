@@ -5,6 +5,7 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Final
 
+from duco_server.domain.accounts import is_banned
 from duco_server.gateway.balance_cache import BalanceCache, format_balance
 from duco_server.gateway.protocol import BalanceCommand
 from duco_server.gateway.sessions import SessionStore
@@ -12,6 +13,7 @@ from duco_server.infra.repos.users import UserRepository
 
 BALANCE_NOT_LOGGED_IN_RESPONSE: Final = "NO,Not logged in"
 BALANCE_UNKNOWN_USER_RESPONSE: Final = "NO,This account doesn't exist"
+BALANCE_BANNED_RESPONSE: Final = "NO,This account is banned"
 
 
 class BalanceStatus(StrEnum):
@@ -20,6 +22,7 @@ class BalanceStatus(StrEnum):
     OK = "ok"
     NOT_LOGGED_IN = "not_logged_in"
     UNKNOWN_USER = "unknown_user"
+    BANNED = "banned"
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +64,15 @@ class BalanceHandler:
                 status=BalanceStatus.NOT_LOGGED_IN,
                 response=BALANCE_NOT_LOGGED_IN_RESPONSE,
             )
+
+        auth_lookup = getattr(self._users, "get_auth_record", None)
+        if callable(auth_lookup):
+            auth = await auth_lookup(session.username)
+            if auth is not None and is_banned(auth.ban):
+                return BalanceResult(
+                    status=BalanceStatus.BANNED,
+                    response=BALANCE_BANNED_RESPONSE,
+                )
 
         username = command.username or session.username
         cached = await self._cache.get(username)

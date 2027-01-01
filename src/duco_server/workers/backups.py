@@ -8,12 +8,14 @@ import logging
 import os
 import shutil
 import tempfile
-from collections.abc import Callable, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Final, Protocol
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from duco_server.config import get_backup_settings
 
@@ -65,10 +67,23 @@ class SubprocessBackupRunner:
 
     async def run(self, command: Sequence[str]) -> CommandResult:
         """Execute the command argument vector, killing it after the timeout."""
+        return await self.run_with_env(command, None)
+
+    async def run_with_env(
+        self,
+        command: Sequence[str],
+        env: Mapping[str, str] | None,
+    ) -> CommandResult:
+        """Execute the command with optional extra environment variables."""
+        merged_env = None
+        if env:
+            merged_env = dict(os.environ)
+            merged_env.update(env)
         process = await asyncio.create_subprocess_exec(
             *command,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=merged_env,
         )
         try:
             raw_stdout, raw_stderr = await asyncio.wait_for(
@@ -133,6 +148,7 @@ class BackupWorker:
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
     database_url: str | None = None
     backup_dir: Path = Path("/backups")
+    retention_days: int = 14
 
     def __post_init__(self) -> None:
         _validate_single_line(self.stanza, "stanza")
@@ -142,6 +158,8 @@ class BackupWorker:
             raise ValueError("pgdata must not be empty")
         if self.interval_seconds <= 0:
             raise ValueError("backup interval must be positive")
+        if self.retention_days <= 0:
+            raise ValueError("backup retention days must be positive")
 
     def plan_kind(self, now: datetime | None = None) -> BackupKind:
         """Choose a full backup on Sundays and an incremental backup otherwise."""
@@ -163,11 +181,12 @@ class BackupWorker:
                 raise ValueError("database_url is required for pg_dump backups")
             timestamp = self.clock().astimezone(UTC).strftime("%Y%m%d-%H%M%S")
             target = self.backup_dir / f"duco-{timestamp}.dump"
+            safe_url, _ = _database_url_without_password(self.database_url)
             return (
                 self.binary or "pg_dump",
                 "--format=custom",
                 f"--file={target}",
-                self.database_url,
+                safe_url,
             )
         if self.pgdata is None:
             raise ValueError("pgdata is required for wal-g backups")
@@ -190,11 +209,39 @@ class BackupWorker:
         return (binary, "backup-fetch", str(target_dir), "LATEST")
 
     def _redacted_command(self, command: tuple[str, ...]) -> str:
-        if self.tool is BackupTool.PGDUMP and self.database_url:
-            return " ".join(
-                "postgresql://***" if part == self.database_url else part for part in command
-            )
         return " ".join(command)
+
+    def _pg_dump_env(self) -> Mapping[str, str] | None:
+        if self.tool is not BackupTool.PGDUMP or not self.database_url:
+            return None
+        _, password = _database_url_without_password(self.database_url)
+        if not password:
+            return None
+        return {"PGPASSWORD": password}
+
+    async def _run_command(self, command: tuple[str, ...]) -> CommandResult:
+        env = self._pg_dump_env()
+        run_with_env = getattr(self.runner, "run_with_env", None)
+        if env is not None and callable(run_with_env):
+            result: CommandResult = await run_with_env(command, env)
+            return result
+        return await self.runner.run(command)
+
+    async def _prune_old_dumps(self) -> int:
+        if self.tool is not BackupTool.PGDUMP or not self.backup_dir.is_dir():
+            return 0
+        cutoff = time.time() - self.retention_days * 86400
+        removed = 0
+        for path in self.backup_dir.glob("duco-*.dump"):
+            try:
+                if path.is_file() and path.stat().st_mtime < cutoff:
+                    path.unlink()
+                    removed += 1
+            except OSError:
+                logger.warning("failed to prune old dump %s", path, exc_info=True)
+        if removed:
+            logger.info("pruned %d old pg_dump file(s)", removed)
+        return removed
 
     async def verify_restore(
         self,
@@ -282,7 +329,7 @@ class BackupWorker:
         selected = self.plan_kind() if kind is None else kind
         try:
             command = self.build_command(selected)
-            result = await self.runner.run(command)
+            result = await self._run_command(command)
         except Exception:
             logger.exception("backup execution failed")
             return None
@@ -295,6 +342,7 @@ class BackupWorker:
         )
         if outcome.succeeded:
             logger.info("backup succeeded: %s", self._redacted_command(command))
+            await self._prune_old_dumps()
         else:
             logger.error(
                 "backup failed with exit code %d: %s: %s",
@@ -313,6 +361,20 @@ class BackupWorker:
                 await asyncio.wait_for(stop.wait(), timeout=self.interval_seconds)
             except TimeoutError:
                 continue
+
+
+def _database_url_without_password(url: str) -> tuple[str, str | None]:
+    """Return a connection URL with the password removed plus the raw password."""
+    parsed = urlsplit(url)
+    if parsed.password is None:
+        return url, None
+    userinfo, separator, hostpart = parsed.netloc.rpartition("@")
+    if not separator:
+        return url, None
+    username = userinfo.split(":", 1)[0] if ":" in userinfo else userinfo
+    safe_netloc = f"{username}@{hostpart}"
+    safe_url = urlunsplit((parsed.scheme, safe_netloc, parsed.path, parsed.query, parsed.fragment))
+    return safe_url, unquote(parsed.password)
 
 
 def _validate_single_line(value: str, name: str) -> None:
@@ -395,6 +457,7 @@ async def run_backup_worker(args: argparse.Namespace) -> int:
         interval_seconds=args.interval,
         database_url=os.environ.get("DATABASE_URL"),
         backup_dir=Path(settings.backup_dir),
+        retention_days=settings.backup_retention_days,
     )
     if args.restore_check:
         restore_outcome = await worker.verify_restore(

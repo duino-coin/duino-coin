@@ -221,7 +221,7 @@ async def test_migrated_pool_http_requires_secret_signed_rewards_and_unused_nonc
     from duco_server.domain.pools import hash_pool_secret
     from duco_server.infra.repos.pools import PoolAuthRecord
 
-    secret = "migrated-pool-secret-1234"
+    secret = "migrated-pool-secret-0123456789abcd"
     used_nonces: set[str] = set()
 
     @dataclass
@@ -237,6 +237,10 @@ async def test_migrated_pool_http_requires_secret_signed_rewards_and_unused_nonc
                 return False
             used_nonces.add(nonce)
             return True
+
+        async def release_settlement_nonce(self, pool_identifier: str, nonce: str) -> None:
+            del pool_identifier
+            used_nonces.discard(nonce)
 
     pool_repo = MigratedPools(
         target=PoolSettlementTarget(identifier="rsnode", name="rs-node-1", host="127.0.0.1")
@@ -264,8 +268,17 @@ async def test_migrated_pool_http_requires_secret_signed_rewards_and_unused_nonc
     assert json.loads(unsigned.body)["success"] is False
     assert settlement.calls == []
 
+    from duco_server.gateway.pool_http import _settlement_signature_message
+
     nonce = "nonce-12345678"
-    message = f"rsnode\nbatch-1\n{nonce}\n".encode() + rewards
+    message = _settlement_signature_message(
+        "rsnode",
+        "batch-1",
+        nonce,
+        request.query,
+        rewards,
+        b"{}",
+    )
     signature = hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
     signed = HttpRequest(
         method="POST",

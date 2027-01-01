@@ -247,7 +247,14 @@ async def test_remove_pool_deletes_and_reports_existence() -> None:
 
 async def test_get_settlement_target_maps_host_name() -> None:
     repository, connection, _ = _repository()
-    connection.rows = [{"identifier": "pool-1", "name": "Pool One", "host": "pool.example"}]
+    connection.rows = [
+        {
+            "identifier": "pool-1",
+            "name": "Pool One",
+            "host": "pool.example",
+            "migrated": False,
+        }
+    ]
 
     target = await repository.get_settlement_target("pool-1")
 
@@ -262,7 +269,7 @@ async def test_get_settlement_target_maps_host_name() -> None:
 
     connection.rows = []
     assert await repository.get_settlement_target("missing") is None
-    connection.rows = [{"identifier": "pool-2", "name": "No Host", "host": None}]
+    connection.rows = [{"identifier": "pool-2", "name": "No Host", "host": None, "migrated": True}]
     assert await repository.get_settlement_target("pool-2") is None
 
 
@@ -283,6 +290,7 @@ async def test_list_pools_maps_explicit_columns() -> None:
             "connections": 7,
             "lastsync": synced_at,
             "disabled": False,
+            "secret_configured": True,
         },
         {
             "identifier": "pool-2",
@@ -297,6 +305,7 @@ async def test_list_pools_maps_explicit_columns() -> None:
             "connections": 0,
             "lastsync": None,
             "disabled": True,
+            "secret_configured": False,
         },
     ]
 
@@ -317,6 +326,7 @@ async def test_list_pools_maps_explicit_columns() -> None:
             connections=7,
             lastsync=synced_at,
             disabled=False,
+            secret_configured=True,
         ),
         PoolSummary(
             identifier="pool-2",
@@ -331,12 +341,14 @@ async def test_list_pools_maps_explicit_columns() -> None:
             connections=0,
             lastsync=None,
             disabled=True,
+            secret_configured=False,
         ),
     )
     query, args = connection.fetch_calls[0]
     assert query == (
         "SELECT identifier, name, host, host(ip) AS ip, port, status, "
-        "hidden, cpu, ram, connections, lastsync, disabled "
+        "hidden, cpu, ram, connections, lastsync, disabled, "
+        "(secret_hash IS NOT NULL) AS secret_configured "
         "FROM pools "
         "ORDER BY identifier"
     )

@@ -26,7 +26,11 @@ from duco_server.gateway.protocol import (
     PoolLogoutCommand,
     PoolSyncCommand,
 )
-from duco_server.gateway.ratelimit import DEFAULT_POOL_SYNC_POLICY
+from duco_server.gateway.ratelimit import (
+    DEFAULT_POOL_SYNC_POLICY,
+    RateLimitPolicy,
+    pool_rate_identity,
+)
 from duco_server.infra.repos.pools import PoolRegistrationOutcome, PoolsRepository
 
 if TYPE_CHECKING:
@@ -95,6 +99,13 @@ class PoolHandler:
         if limited is not None:
             return PoolLoginResult(response=limited)
         payload = command.payload
+        pool_limited = await self._check_pool_limit(
+            "pool_login",
+            payload.identifier,
+            DEFAULT_POOL_SYNC_POLICY,
+        )
+        if pool_limited is not None:
+            return PoolLoginResult(response=pool_limited)
         auth_lookup = getattr(self._pools, "get_pool_auth", None)
         if callable(auth_lookup):
             auth = await auth_lookup(payload.identifier)
@@ -103,7 +114,7 @@ class PoolHandler:
             if auth.secret_hash is not None:
                 if not payload.secret or not verify_pool_secret(payload.secret, auth.secret_hash):
                     return PoolLoginResult(response=POOL_AUTH_FAILED_RESPONSE)
-                if payload.signature is not None and not self._signature_ok_with_key(
+                if payload.signature is None or not self._signature_ok_with_key(
                     payload,
                     payload.secret,
                 ):
@@ -139,16 +150,25 @@ class PoolHandler:
         limited = await self._check_ip_limit(ip_addr)
         if limited is not None:
             return limited
-        if self._rate_limiter is not None:
-            pool_limited = await self._rate_limiter.check(
-                "pool_sync",
-                pool_identifier,
-                policy=DEFAULT_POOL_SYNC_POLICY,
-            )
-            if not pool_limited.allowed:
-                return POOL_RATE_LIMITED_RESPONSE
+        pool_limited = await self._check_pool_limit(
+            "pool_sync",
+            pool_identifier,
+            DEFAULT_POOL_SYNC_POLICY,
+        )
+        if pool_limited is not None:
+            return pool_limited
         payload = command.payload
-        if not await self._pool_is_migrated(pool_identifier) and not self._signature_ok(payload):
+        auth_lookup = getattr(self._pools, "get_pool_auth", None)
+        auth = await auth_lookup(pool_identifier) if callable(auth_lookup) else None
+        if auth is not None and auth.secret_hash is not None:
+            if not payload.secret or not verify_pool_secret(payload.secret, auth.secret_hash):
+                return POOL_AUTH_FAILED_RESPONSE
+            if payload.signature is None or not self._signature_ok_with_key(
+                payload,
+                payload.secret,
+            ):
+                return POOL_INVALID_SIGNATURE_RESPONSE
+        elif not self._signature_ok(payload):
             return POOL_INVALID_SIGNATURE_RESPONSE
         pool_name = await self._pool_name(pool_identifier)
         if payload.post and self._settlement is not None:
@@ -219,22 +239,15 @@ class PoolHandler:
         ):
             return POOL_INVALID_DATA_RESPONSE
         if command.payload.secret is None:
-            outcome = await self._pools.add_pool(
-                identifier=request.identifier,
-                name=request.name,
-                host=request.host,
-                port=request.port,
-                hidden=request.hidden,
-            )
-        else:
-            outcome = await self._pools.add_pool(
-                identifier=request.identifier,
-                name=request.name,
-                host=request.host,
-                port=request.port,
-                hidden=request.hidden,
-                secret_hash=hash_pool_secret(command.payload.secret),
-            )
+            return POOL_INVALID_DATA_RESPONSE
+        outcome = await self._pools.add_pool(
+            identifier=request.identifier,
+            name=request.name,
+            host=request.host,
+            port=request.port,
+            hidden=request.hidden,
+            secret_hash=hash_pool_secret(command.payload.secret),
+        )
         if outcome is PoolRegistrationOutcome.ALREADY_EXISTS:
             return POOL_IDENTIFIER_EXISTS_RESPONSE
         return POOL_LOGIN_OK_RESPONSE
@@ -265,12 +278,22 @@ class PoolHandler:
             return POOL_IDENTIFIER_NOT_FOUND_RESPONSE
         return POOL_REMOVE_OK_RESPONSE
 
-    async def _pool_is_migrated(self, identifier: str) -> bool:
-        auth_lookup = getattr(self._pools, "get_pool_auth", None)
-        if not callable(auth_lookup):
-            return False
-        auth = await auth_lookup(identifier)
-        return auth is not None and auth.secret_hash is not None
+    async def _check_pool_limit(
+        self,
+        scope: str,
+        identifier: str,
+        policy: RateLimitPolicy,
+    ) -> str | None:
+        if self._rate_limiter is None:
+            return None
+        limited = await self._rate_limiter.check(
+            scope,
+            pool_rate_identity(identifier),
+            policy=policy,
+        )
+        if not limited.allowed:
+            return POOL_RATE_LIMITED_RESPONSE
+        return None
 
     def _signature_ok(self, payload: BaseModel) -> bool:
         if self._hmac_secret is None:

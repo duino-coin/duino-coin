@@ -367,6 +367,8 @@ def protocol_ban(username: str, reason: str = "None") -> None:
             redis = create_redis_client(get_admin_settings().redis_url)
             try:
                 await SessionStore(redis).revoke_user_sessions(username)
+            except Exception:
+                logger.exception("protocol_ban(%s): failed to revoke sessions", username)
             finally:
                 await redis.aclose()
         return updated

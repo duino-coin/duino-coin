@@ -690,8 +690,11 @@ class AdminTuiApp(App[None]):
             port = "-" if pool.port is None else str(pool.port)
             cpu = "-" if pool.cpu is None else f"{pool.cpu:.1f}%"
             ram = "-" if pool.ram is None else f"{pool.ram:.1f}%"
+            shown_identifier = (
+                pool.identifier if pool.secret_configured else f"{pool.identifier[:2]}***"
+            )
             self._write_console(
-                f"[bold]{escape(pool.identifier)}[/] {escape(pool.name)} "
+                f"[bold]{escape(shown_identifier)}[/] {escape(pool.name)} "
                 f"{escape(host)}:{escape(port)} status={escape(pool.status)} "
                 f"conn={pool.connections} cpu={cpu} ram={ram} "
                 f"hidden={_yes_no(pool.hidden)} disabled={_yes_no(pool.disabled)}"

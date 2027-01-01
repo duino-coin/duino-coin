@@ -73,6 +73,51 @@ async def test_user_exists_maps_registered_and_missing_users() -> None:
     assert users.calls == ["alice", "missing"]
 
 
+async def test_history_queries_are_rate_limited_per_ip() -> None:
+    from duco_server.gateway.handlers.history import HISTORY_RATE_LIMITED_RESPONSE
+    from duco_server.gateway.ratelimit import RateLimitResult
+
+    class DeniedLimiter:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        async def check(
+            self,
+            scope: str,
+            identifier: str,
+            *,
+            policy: object,
+            cost: int = 1,
+        ) -> RateLimitResult:
+            del policy, cost
+            self.calls.append((scope, identifier))
+            return RateLimitResult(False, 0, 5)
+
+    limiter = DeniedLimiter()
+    users = FakeUsers(exists=True)
+    transactions = FakeTransactions()
+    handler = HistoryHandler(
+        users=users,  # type: ignore[arg-type]
+        transactions=transactions,  # type: ignore[arg-type]
+        rate_limiter=limiter,  # type: ignore[arg-type]
+    )
+
+    uexi = await handler.handle_user_exists(
+        UserExistsCommand(username="alice"),
+        ip_addr="2001:db8::1",
+    )
+    gtxl = await handler.handle_transactions(
+        TransactionsCommand(username="alice", limit=1),
+        ip_addr="2001:db8::2",
+    )
+
+    assert uexi == HISTORY_RATE_LIMITED_RESPONSE
+    assert gtxl == HISTORY_RATE_LIMITED_RESPONSE
+    assert users.calls == []
+    assert transactions.calls == []
+    assert limiter.calls[0][1] == limiter.calls[1][1]
+
+
 async def test_transactions_empty_history_returns_empty_legacy_dict() -> None:
     handler, _, transactions = _handler()
 

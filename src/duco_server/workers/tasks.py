@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import os
 from datetime import UTC, datetime
@@ -85,6 +87,13 @@ def _as_context(ctx: dict[Any, Any]) -> WorkerContext:
     return cast(WorkerContext, ctx)
 
 
+def _url_secret(url: str) -> str:
+    from urllib.parse import unquote, urlsplit
+
+    password = urlsplit(url).password
+    return "" if password is None else unquote(password)
+
+
 async def startup(ctx: dict[str, Any]) -> None:
     """Open shared PostgreSQL/Redis/HTTP clients for the arq worker process."""
     settings = get_admin_settings()
@@ -156,7 +165,36 @@ async def run_miner_registry_task(ctx: dict[Any, Any]) -> int:
 
 
 EXPORTER_LOCK_KEY: Final = "duco:exporter:lock"
-EXPORTER_LOCK_TTL_SECONDS: Final = 120
+EXPORTER_LOCK_TTL_SECONDS: Final = 600
+EXPORTER_LOCK_RENEW_SECONDS: Final = 120.0
+_EXPORTER_LOCK_RENEW_SCRIPT: Final = """
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+    return redis.call("EXPIRE", KEYS[1], tonumber(ARGV[2]))
+end
+return 0
+"""
+
+
+async def _renew_exporter_lock(redis: Any, token: str) -> None:
+    while True:
+        await asyncio.sleep(EXPORTER_LOCK_RENEW_SECONDS)
+        try:
+            eval_fn = getattr(redis, "eval", None)
+            if callable(eval_fn):
+                renewed = await eval_fn(
+                    _EXPORTER_LOCK_RENEW_SCRIPT,
+                    1,
+                    EXPORTER_LOCK_KEY,
+                    token,
+                    str(EXPORTER_LOCK_TTL_SECONDS),
+                )
+                if not renewed:
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("failed to renew exporter lock", exc_info=True)
+            return
 
 
 async def run_exporter_task(ctx: dict[Any, Any]) -> ExportResult | None:
@@ -179,6 +217,11 @@ async def run_exporter_task(ctx: dict[Any, Any]) -> ExportResult | None:
         if not acquired:
             logger.info("exporter run skipped: another export is still running")
             return None
+    renew_task = (
+        asyncio.create_task(_renew_exporter_lock(redis, lock_token))
+        if acquired and hasattr(redis, "eval")
+        else None
+    )
     worker = ExporterWorker(
         miners=MinerSessionRepository(database),
         transactions=TransactionRepository(database),
@@ -196,10 +239,16 @@ async def run_exporter_task(ctx: dict[Any, Any]) -> ExportResult | None:
         ),
         pool_rewards_file=Path(settings.pool_rewards_file),
         server_version=settings.server_ver,
+        legacy_compat=settings.exporter_legacy_compat,
+        pseudonym_key=_url_secret(settings.database_url),
     )
     try:
         return await worker.run_once()
     finally:
+        if renew_task is not None:
+            renew_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await renew_task
         if acquired and hasattr(redis, "delete"):
             try:
                 current = await redis.get(EXPORTER_LOCK_KEY)
@@ -233,6 +282,7 @@ async def run_backup_task(ctx: dict[Any, Any]) -> BackupOutcome | None:
         binary=settings.backup_binary,
         database_url=admin_settings.database_url,
         backup_dir=Path(settings.backup_dir),
+        retention_days=settings.backup_retention_days,
     )
     outcome = await worker.run_once()
     if outcome is None or not getattr(outcome, "succeeded", True):
@@ -255,6 +305,7 @@ async def run_backup_restore_check_task(
         binary=settings.backup_binary,
         database_url=admin_settings.database_url,
         backup_dir=Path(settings.backup_dir),
+        retention_days=settings.backup_retention_days,
     )
     return await worker.verify_restore()
 

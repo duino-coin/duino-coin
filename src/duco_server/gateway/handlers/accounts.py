@@ -244,7 +244,20 @@ class AccountHandler:
             if updated:
                 revoke_others = getattr(self._sessions, "revoke_other_sessions", None)
                 if callable(revoke_others) and session_token:
-                    await revoke_others(session.username, session_token)
+                    last_error: Exception | None = None
+                    for attempt in range(3):
+                        try:
+                            await revoke_others(session.username, session_token)
+                            last_error = None
+                            break
+                        except Exception as exc:
+                            last_error = exc
+                            if attempt < 2:
+                                await asyncio.sleep(0.05)
+                    if last_error is not None:
+                        raise RuntimeError(
+                            "password changed but failed to revoke other sessions"
+                        ) from last_error
                 return ChangePasswordResult(
                     status=ChangePasswordStatus.OK,
                     response=CHGP_OK_RESPONSE,

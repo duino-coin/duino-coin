@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -142,8 +143,31 @@ class ExportResult:
     notices: int = 0
 
 
+def _url_secret(url: str) -> str:
+    from urllib.parse import unquote, urlsplit
+
+    password = urlsplit(url).password
+    return "" if password is None else unquote(password)
+
+
+def _pseudonym(value: str, key: str = "") -> str:
+    """Stable keyed pseudonym for redacted legacy export fields."""
+    if key:
+        return hmac.new(key.encode("utf-8"), value.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _chmod_private(path: Path, mode: int = 0o600) -> None:
+    with contextlib_suppress(OSError):
+        os.chmod(path, mode)
+
+
 @contextmanager
-def _write_transaction(path: Path) -> Iterator[sqlite3.Connection]:
+def _write_transaction(
+    path: Path,
+    *,
+    mode: int = 0o600,
+) -> Iterator[sqlite3.Connection]:
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(
         path,
@@ -151,10 +175,11 @@ def _write_transaction(path: Path) -> Iterator[sqlite3.Connection]:
         isolation_level=None,
     )
     try:
-        with contextlib_suppress(OSError):
-            os.chmod(path, 0o600)
+        _chmod_private(path, mode)
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA synchronous=NORMAL")
+        _chmod_private(Path(f"{path}-wal"), mode)
+        _chmod_private(Path(f"{path}-shm"), mode)
         connection.execute("BEGIN IMMEDIATE")
         try:
             yield connection
@@ -165,6 +190,8 @@ def _write_transaction(path: Path) -> Iterator[sqlite3.Connection]:
             connection.execute("COMMIT")
     finally:
         connection.close()
+        _chmod_private(Path(f"{path}-wal"), mode)
+        _chmod_private(Path(f"{path}-shm"), mode)
 
 
 def write_minerapi_db(path: Path, rows: Sequence[MinerSnapshot]) -> int:
@@ -526,7 +553,7 @@ def write_legacy_users_db(path: Path, rows: Sequence[LegacyUserRow]) -> int:
             [
                 (
                     row.username,
-                    "",
+                    "!locked!",
                     row.email,
                     float(row.balance),
                     _legacy_created(row.created_at),
@@ -546,7 +573,13 @@ def write_legacy_users_db(path: Path, rows: Sequence[LegacyUserRow]) -> int:
     return len(rows)
 
 
-def write_gift_cards_db(path: Path, rows: Sequence[GiftCardRow]) -> int:
+def write_gift_cards_db(
+    path: Path,
+    rows: Sequence[GiftCardRow],
+    *,
+    preserve_keys: bool = False,
+    pseudonym_key: str = "",
+) -> int:
     """Materialize legacy `config/gift_cards.db :: Cards`."""
     with _write_transaction(path) as connection:
         connection.execute("DROP TABLE IF EXISTS Cards")
@@ -560,7 +593,7 @@ def write_gift_cards_db(path: Path, rows: Sequence[GiftCardRow]) -> int:
                     _legacy_epoch(row.ts),
                     row.username,
                     float(row.value),
-                    hashlib.sha256(row.key.encode("utf-8")).hexdigest(),
+                    row.key if preserve_keys else _pseudonym(row.key, pseudonym_key),
                 )
                 for row in rows
             ],
@@ -591,6 +624,9 @@ def write_alt_accounts_db(
     path: Path,
     alt_rows: Sequence[LegacyAltAccountRow],
     chain_rows: Sequence[tuple[str, str]],
+    *,
+    preserve_ips: bool = False,
+    pseudonym_key: str = "",
 ) -> int:
     """Materialize legacy `config/alt_accounts.db` tables."""
     with _write_transaction(path) as connection:
@@ -605,7 +641,7 @@ def write_alt_accounts_db(
             "INSERT INTO alt_accounts (ip_addr, usernames, change) VALUES (?, ?, ?)",
             [
                 (
-                    hashlib.sha256(row.ip_addr.encode("utf-8")).hexdigest()[:32],
+                    row.ip_addr if preserve_ips else _pseudonym(row.ip_addr, pseudonym_key)[:32],
                     row.usernames,
                     _legacy_epoch(row.changed_at) or 1718727556,
                 )
@@ -627,7 +663,7 @@ def write_prices_db(path: Path, rows: Sequence[PriceHistoryRow]) -> int:
             logger.warning("skipping invalid price asset %r", row.asset)
             continue
         grouped.setdefault(row.asset, []).append(row)
-    with _write_transaction(path) as connection:
+    with _write_transaction(path, mode=0o644) as connection:
         existing = [
             str(item[0])
             for item in connection.execute(
@@ -661,7 +697,7 @@ def write_prices_db(path: Path, rows: Sequence[PriceHistoryRow]) -> int:
 
 def write_active_users_db(path: Path, rows: Sequence[NetworkStatRow]) -> int:
     """Materialize legacy `charts/active_users.db :: data`."""
-    with _write_transaction(path) as connection:
+    with _write_transaction(path, mode=0o644) as connection:
         connection.execute("DROP TABLE IF EXISTS data")
         connection.execute(
             "CREATE TABLE data (day_unix INTEGER UNIQUE, day TEXT UNIQUE, "
@@ -701,7 +737,7 @@ def _last_transaction_id(path: Path) -> int:
     return int(row[0])
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
+def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=f".{path.name}.",
@@ -715,21 +751,29 @@ def _atomic_write_text(path: Path, text: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary_path, path)
-        with contextlib_suppress(OSError):
-            os.chmod(path, 0o600)
+        _chmod_private(path, mode)
     except Exception:
         temporary_path.unlink(missing_ok=True)
         raise
 
 
-def write_json_atomic(path: Path, payload: object) -> None:
+def write_json_atomic(path: Path, payload: object, *, mode: int = 0o600) -> None:
     """Write a JSON feed through a temporary file and atomic replace."""
-    _atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False))
+    _atomic_write_text(
+        path,
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        mode=mode,
+    )
 
 
-def write_banned_txt(path: Path, usernames: Sequence[str]) -> None:
+def write_banned_txt(
+    path: Path,
+    usernames: Sequence[str],
+    *,
+    mode: int = 0o600,
+) -> None:
     """Write the legacy newline-separated `banned.txt` moderation list."""
-    _atomic_write_text(path, "".join(f"{username}\n" for username in usernames))
+    _atomic_write_text(path, "".join(f"{username}\n" for username in usernames), mode=mode)
 
 
 def read_jailed_usernames(path: Path) -> tuple[str, ...]:
@@ -764,7 +808,7 @@ def sync_notices(source_dir: Path, target_dir: Path) -> int:
         except (OSError, ValueError) as exc:
             logger.warning("skipping invalid notice %s: %s", source, exc)
             continue
-        _atomic_write_text(target_dir / source.name, text)
+        _atomic_write_text(target_dir / source.name, text, mode=0o644)
         written += 1
     return written
 
@@ -789,6 +833,8 @@ class ExporterWorker:
     server_version: str = "2.0.0"
     interval_seconds: float = DEFAULT_EXPORT_INTERVAL_SECONDS
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+    legacy_compat: bool = False
+    pseudonym_key: str = ""
 
     def __post_init__(self) -> None:
         if self.interval_seconds <= 0:
@@ -866,6 +912,8 @@ class ExporterWorker:
                 write_gift_cards_db,
                 directory / "gift_cards.db",
                 gift_cards,
+                preserve_keys=self.legacy_compat,
+                pseudonym_key=self.pseudonym_key,
             )
             await asyncio.to_thread(
                 write_limits_db,
@@ -877,6 +925,8 @@ class ExporterWorker:
                 directory / "alt_accounts.db",
                 legacy_alts,
                 legacy_chains,
+                preserve_ips=self.legacy_compat,
+                pseudonym_key=self.pseudonym_key,
             )
             charts_dir = public / "charts"
             await asyncio.to_thread(
@@ -893,36 +943,47 @@ class ExporterWorker:
                 write_json_atomic,
                 public / FOUND_BLOCKS_FILENAME,
                 build_found_blocks_json(block_rows),
+                mode=0o644,
             )
             await asyncio.to_thread(
                 write_json_atomic,
                 public / BALANCES_FILENAME,
                 build_balances_json(balance_rows),
+                mode=0o644,
             )
             tx_json_path = public / TRANSACTIONS_JSON_FILENAME
             existing_tx_json: dict[str, object] = {}
+            existing_tx_json_loaded = False
             if last_transaction_id > 0 and tx_json_path.is_file():
                 try:
                     loaded = json.loads(tx_json_path.read_text(encoding="utf-8"))
                     if isinstance(loaded, dict):
                         existing_tx_json = loaded
+                        existing_tx_json_loaded = True
                 except (OSError, ValueError):
-                    existing_tx_json = {}
-            existing_tx_json.update(build_transactions_json(transaction_rows))
+                    existing_tx_json_loaded = False
+            if last_transaction_id > 0 and not existing_tx_json_loaded:
+                full_transaction_rows = await self.transactions.list_for_export()
+                existing_tx_json = build_transactions_json(full_transaction_rows)
+            else:
+                existing_tx_json.update(build_transactions_json(transaction_rows))
             await asyncio.to_thread(
                 write_json_atomic,
                 tx_json_path,
                 existing_tx_json,
+                mode=0o644,
             )
             await asyncio.to_thread(
                 write_banned_txt,
                 public / BANNED_FILENAME,
                 banned_rows,
+                mode=0o644,
             )
             await asyncio.to_thread(
                 write_json_atomic,
                 public / JAILED_FILENAME,
                 list(jailed_rows),
+                mode=0o644,
             )
             await asyncio.to_thread(
                 write_json_atomic,
@@ -945,6 +1006,7 @@ class ExporterWorker:
                     ram_usage=system_stats.ram_percent,
                     current_difficulty=current_difficulty,
                 ),
+                mode=0o644,
             )
         except Exception:
             logger.exception("failed to export REST API read-models")
@@ -1061,6 +1123,8 @@ async def run_exporter_worker(args: argparse.Namespace) -> int:
             pool_rewards_file=args.pool_rewards_file,
             server_version=settings.server_ver,
             interval_seconds=args.interval,
+            legacy_compat=settings.exporter_legacy_compat,
+            pseudonym_key=_url_secret(settings.database_url),
         )
         if args.once:
             return 0 if await worker.run_once() is not None else 1

@@ -292,7 +292,20 @@ class AdminService:
         )
         if not updated:
             return BanActionResult(updated=False)
-        revoked = await self._sessions.revoke_user_sessions(validated)
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                revoked = await self._sessions.revoke_user_sessions(validated)
+                last_error = None
+                break
+            except Exception as exc:
+                last_error = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.05)
+        if last_error is not None:
+            raise RuntimeError(
+                "account banned but failed to revoke active sessions"
+            ) from last_error
         return BanActionResult(updated=True, revoked_sessions=revoked)
 
     async def unban_account(

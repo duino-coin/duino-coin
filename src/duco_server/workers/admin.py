@@ -61,7 +61,12 @@ def build_parser() -> argparse.ArgumentParser:
         ip_parser = subparsers.add_parser(command_name)
         ip_parser.add_argument("ip")
 
-    subparsers.add_parser("pools", help="list registered pools")
+    pools_parser = subparsers.add_parser("pools", help="list registered pools")
+    pools_parser.add_argument(
+        "--show-legacy-identifiers",
+        action="store_true",
+        help="also print identifiers of pools that still use legacy identifier auth",
+    )
 
     pool_secret_parser = subparsers.add_parser(
         "pool-secret",
@@ -140,8 +145,9 @@ async def execute_command(
             output("No pools registered")
             return 0
         output("identifier\tname\thost\tport\tstatus\tconnections\thidden\tdisabled")
+        show_legacy = bool(getattr(args, "show_legacy_identifiers", False))
         for pool in summaries:
-            output(_format_pool(pool))
+            output(_format_pool(pool, show_legacy=show_legacy))
         return 0
 
     try:
@@ -173,7 +179,19 @@ async def execute_command(
             output(f"User not found: {username}")
             return 1
         if sessions is not None:
-            await sessions.revoke_user_sessions(username)
+            last_error: Exception | None = None
+            for attempt in range(3):
+                try:
+                    await sessions.revoke_user_sessions(username)
+                    last_error = None
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    if attempt < 2:
+                        await asyncio.sleep(0.05)
+            if last_error is not None:
+                output(f"Banned {username} but failed to revoke active sessions: {last_error}")
+                return 1
         output(f"Banned {username}")
         return 0
 
@@ -218,11 +236,14 @@ def _format_decimal(value: Decimal) -> str:
     return text or "0"
 
 
-def _format_pool(pool: PoolSummary) -> str:
+def _format_pool(pool: PoolSummary, *, show_legacy: bool = False) -> str:
     host = pool.host or pool.ip or "unknown"
     port = "" if pool.port is None else str(pool.port)
+    identifier = pool.identifier
+    if not pool.secret_configured and not show_legacy:
+        identifier = f"{identifier[:2]}***"
     return (
-        f"{pool.identifier}\t{pool.name}\t{host}\t{port}\t{pool.status}\t"
+        f"{identifier}\t{pool.name}\t{host}\t{port}\t{pool.status}\t"
         f"{pool.connections}\t{pool.hidden}\t{pool.disabled}"
     )
 

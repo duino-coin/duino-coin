@@ -249,9 +249,11 @@ Compose builds the multi-stage `Dockerfile` and runs `migrate` (`alembic upgrade
 before the gateway/worker start), `postgres`, `redis` (password-protected), `gateway`
 (health port `127.0.0.1:8080`, trusting PROXY protocol only from Caddy's fixed address
 `172.30.0.10`), `worker` (`arq duco_server.workers.tasks.WorkerSettings`) and `caddy`
-(TCP `2806-2815` with PROXY protocol v1, plus HTTP/HTTPS `80`/`443` for `/pool_sync/`
-and `/poolsyncdata/`). Enable `TLS_CERTFILE`/`TLS_KEYFILE` or terminate TLS before
-sending real user passwords. The worker stores exporter read-models in the
+(TCP `2806-2815` with optional TLS termination for clients when `DUCO_DOMAIN` is set
+and PROXY protocol v1 to the gateway, plus HTTP/HTTPS `80`/`443` for `/pool_sync/`
+and `/poolsyncdata/`). Do not set `TLS_CERTFILE`/`TLS_KEYFILE` on the gateway when
+Caddy is sending PROXY protocol; terminate TLS in Caddy (or expose the gateway
+directly without PROXY) before sending real user passwords. The worker stores exporter read-models in the
 `worker_data:/data` volume (`EXPORTER_OUTPUT_DIR`, `EXPORTER_PUBLIC_DIR`); exported
 legacy user rows intentionally omit password hashes and miner PINs.
 
@@ -259,32 +261,48 @@ Pool secrets and settlement changes:
 
 - Existing pools keep working with identifier authentication. Rotate a pool to a
   per-pool secret with `python -m duco_server.workers.admin pool-secret <identifier>`
-  (the secret is printed once; only a salted hash is stored). Migrated pools send
-  `secret` in `PoolLogin`, and `/pool_sync/` requests send `X-Pool-Secret`.
+  (the secret is printed once; only a salted hash is stored; generate secrets with
+  this command rather than choosing one by hand). Migrated pools send `secret` and a
+  payload `signature` in `PoolLogin` and `PoolSync`; `/pool_sync/` requests send
+  `X-Pool-Secret`. New pools registered with `PoolLoginAdd` must include `secret`
+  (32-256 characters).
 - Migrated `POST /pool_sync/` uploads must also send `batch_id` plus `X-Pool-Nonce`
   and `X-Pool-Signature` = HMAC-SHA256(pool secret, `identifier\nbatch_id\nnonce\n` +
-  rewards bytes); each nonce is accepted once.
+  newline-separated query values `name\nport\nblockIncrease\ncpu\nram\nconnections\n` +
+  rewards bytes + `\n` + workers bytes); each nonce is accepted once and released if
+  settlement fails.
+- Migrated pools use HTTPS for server-initiated settlement (a host without scheme
+  defaults to `https://`; explicit `http://` is rejected).
 - Legacy `{"username": amount}` reward uploads require an explicit `batch_id`
   (multipart field or query parameter); use the batch schema for automatic IDs.
 - Malformed reward entries are skipped and reported instead of rejecting the batch.
-- Reward amounts are capped per entry and per batch; disabled pools stop accepting
-  login, sync and settlement.
+- Reward amounts are capped per entry, per batch and per pool per UTC day; disabled
+  pools stop accepting login, sync and settlement.
 - `PoolLogin` no longer changes a pool's registered host/port; `PoolLogout` only works
   on the connection that logged in as that pool.
-- `SEND`, pool login/sync/logout/management and `/pool_sync/` are rate-limited; IPv6
-  addresses share per-/64 buckets; new/changed passwords require at least 8 bytes.
+- `SEND`, pool login/sync/logout/management, `/pool_sync/`, `UEXI`, `GTXL`, `/healthz`
+  and `/readyz` are rate-limited; IPv6 addresses share per-/64 buckets; new/changed
+  passwords require at least 8 bytes.
 - `/metrics` is disabled unless `METRICS_TOKEN` is set; send
   `Authorization: Bearer <token>` to read it.
 
 Backups: `BACKUP_TOOL=pg_dump` runs `pg_dump --format=custom` into `BACKUP_DIR`
-(Compose mounts `backup_data:/backups` and installs `postgresql-client`); restore
-verification runs `pg_restore --list` on the newest dump. `pgbackrest` and `wal-g`
-remain supported when configured with their normal repository settings.
+with the database password passed via `PGPASSWORD` (never in argv or job results);
+old dumps are pruned after `BACKUP_RETENTION_DAYS` (default 14). Compose mounts
+`backup_data:/backups` and installs `postgresql-client`; restore verification runs
+`pg_restore --list` on the newest dump. `pgbackrest` and `wal-g` remain supported
+when configured with their normal repository settings.
 
 Legacy ETL refuses to import into a non-empty `users` table unless `--overwrite` is
 passed; use `--overwrite` only for an intentional re-import, then compare the reported
-balance total. Exported SQLite read-models redact password hashes, miner PINs, gift-card
-keys, transaction IPs and alt-account IPs, and files are written with mode 0600.
+balance total; overwrite preserves an existing email if another target user already
+uses it. Exported SQLite read-models redact password hashes (unmatchable `!locked!`
+placeholder), miner PINs, gift-card keys, transaction IPs and alt-account IPs using
+the keyed pseudonym derived from the database password, and write sensitive files with
+mode 0600 while public feeds/charts remain world-readable. Set
+`EXPORTER_LEGACY_COMPAT=true` only if the legacy app still needs raw gift-card keys or
+alt-account IPs. `admin pools` masks identifiers of legacy-auth pools unless
+`--show-legacy-identifiers` is passed.
 
 ## REST API contract test
 

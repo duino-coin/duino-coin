@@ -1,5 +1,6 @@
 """Redis token-bucket rate limiting per IP and per user."""
 
+import hashlib
 import math
 import time
 from collections.abc import Callable
@@ -122,6 +123,19 @@ DEFAULT_POOL_SYNC_POLICY: Final = RateLimitPolicy(
     capacity=120,
     refill_per_second=2.0,
 )
+DEFAULT_POOL_AUTH_FAILURE_POLICY: Final = RateLimitPolicy(
+    capacity=20,
+    refill_per_second=0.2,
+)
+DEFAULT_LOOKUP_POLICY: Final = RateLimitPolicy(
+    capacity=120,
+    refill_per_second=2.0,
+)
+
+
+def pool_rate_identity(identifier: str) -> str:
+    """Hash pool identifiers so legacy credential-like IDs never enter Redis keys."""
+    return hashlib.sha256(identifier.encode("utf-8")).hexdigest()[:32]
 
 
 def limit_ip_identity(ip_addr: str) -> str:

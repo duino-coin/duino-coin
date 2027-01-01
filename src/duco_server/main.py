@@ -152,6 +152,7 @@ class GatewayApplication:
             history = HistoryHandler(
                 users=users,
                 transactions=transactions,
+                rate_limiter=rate_limiter,
             )
             pools = PoolHandler(
                 pools=pool_repository,
@@ -272,6 +273,16 @@ def main() -> None:
         redis_url=settings.redis_url,
     )
     logger.info("starting DUCO gateway", extra={"ports": settings.ports})
+    if not settings.tls_certfile:
+        logger.warning(
+            "gateway TLS is not configured; terminate TLS in front of the gateway "
+            "(Caddy routes support TLS on 2806-2815 when DUCO_DOMAIN is set)"
+        )
+    if settings.tls_certfile and settings.trusted_proxy_cidrs:
+        logger.warning(
+            "TLS_CERTFILE with TRUSTED_PROXY_CIDRS is unsupported behind a PROXY "
+            "protocol sender; terminate TLS in Caddy instead"
+        )
     run_async(run_gateway(settings))
 
 

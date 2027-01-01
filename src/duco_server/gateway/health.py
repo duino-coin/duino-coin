@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hmac
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Final
@@ -24,6 +25,9 @@ MAX_HEADER_BYTES: Final = 16384
 MAX_REQUEST_BODY_BYTES: Final = 8 * 1024 * 1024
 REQUEST_TIMEOUT_SECONDS: Final = 5.0
 EXTRA_HANDLER_TIMEOUT_SECONDS: Final = 20.0
+HEALTH_RATE_CAPACITY: Final = 120
+HEALTH_RATE_REFILL_PER_SECOND: Final = 2.0
+HEALTH_RATE_MAX_ENTRIES: Final = 2048
 
 _STATUS_REASONS: Final = {
     200: "OK",
@@ -61,6 +65,39 @@ class HttpResponse:
 ExtraHttpHandler = Callable[[HttpRequest], Awaitable[HttpResponse | None]]
 
 
+class _HealthRateLimiter:
+    """Small in-memory token bucket for unauthenticated health probes."""
+
+    def __init__(
+        self,
+        *,
+        capacity: float = HEALTH_RATE_CAPACITY,
+        refill_per_second: float = HEALTH_RATE_REFILL_PER_SECOND,
+    ) -> None:
+        self._capacity = capacity
+        self._refill = refill_per_second
+        self._buckets: dict[str, tuple[float, float]] = {}
+
+    def allow(self, key: str, *, now: float | None = None) -> bool:
+        current = time.monotonic() if now is None else now
+        tokens, updated = self._buckets.get(key, (self._capacity, current))
+        tokens = min(self._capacity, tokens + (current - updated) * self._refill)
+        allowed = tokens >= 1.0
+        if allowed:
+            tokens -= 1.0
+        self._buckets[key] = (tokens, current)
+        if len(self._buckets) > HEALTH_RATE_MAX_ENTRIES:
+            self._prune(current)
+        return allowed
+
+    def _prune(self, now: float) -> None:
+        stale_after = self._capacity / self._refill * 2
+        for key in list(self._buckets):
+            _, updated = self._buckets[key]
+            if now - updated > stale_after:
+                del self._buckets[key]
+
+
 class HealthServer:
     """Serve liveness and readiness probes over a tiny HTTP/1.1 server."""
 
@@ -88,6 +125,7 @@ class HealthServer:
         self._metrics = metrics
         self._extra_handler = extra_handler
         self._metrics_token = metrics_token
+        self._rate_limiter = _HealthRateLimiter()
         self._server: asyncio.AbstractServer | None = None
 
     @property
@@ -129,7 +167,13 @@ class HealthServer:
         writer: asyncio.StreamWriter,
     ) -> None:
         try:
-            response = await self._process_request(reader)
+            peer = writer.get_extra_info("peername")
+            client_ip = (
+                str(peer[0])
+                if isinstance(peer, tuple) and peer and isinstance(peer[0], str)
+                else "unknown"
+            )
+            response = await self._process_request(reader, client_ip=client_ip)
             writer.write(response)
             await writer.drain()
         except (TimeoutError, ConnectionError, ValueError, asyncio.IncompleteReadError):
@@ -141,7 +185,12 @@ class HealthServer:
             with contextlib.suppress(ConnectionError, OSError):
                 await writer.wait_closed()
 
-    async def _process_request(self, reader: asyncio.StreamReader) -> bytes:
+    async def _process_request(
+        self,
+        reader: asyncio.StreamReader,
+        *,
+        client_ip: str = "unknown",
+    ) -> bytes:
         line = await asyncio.wait_for(reader.readline(), timeout=REQUEST_TIMEOUT_SECONDS)
         if not line:
             return _response(400, "bad request\n")
@@ -174,6 +223,8 @@ class HealthServer:
             for key, values in parse_qs(split_target.query, keep_blank_values=True).items()
             if values
         }
+        if path in ("/healthz", "/readyz") and not self._rate_limiter.allow(client_ip):
+            return _response(429, "too many requests\n")
         body = b""
         if "content-length" in headers:
             try:

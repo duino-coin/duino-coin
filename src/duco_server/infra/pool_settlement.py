@@ -289,7 +289,7 @@ def _parse_legacy_worker(item: dict[object, object]) -> MinerHeartbeat:
 
 def _target_base_url(target: PoolSettlementTarget) -> str:
     host = target.host.strip()
-    scheme = "http"
+    scheme = "https" if target.migrated else "http"
     if host.startswith(("http://", "https://")):
         scheme, _, host = host.partition("://")
     if (
@@ -298,6 +298,8 @@ def _target_base_url(target: PoolSettlementTarget) -> str:
         or any(ord(char) < 32 or ord(char) == 127 for char in host)
     ):
         raise PoolSettlementError("invalid pool host")
+    if target.migrated and scheme != "https":
+        raise PoolSettlementError("migrated pool settlement requires https")
     return f"{scheme}://{host}"
 
 

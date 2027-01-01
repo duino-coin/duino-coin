@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -14,6 +15,12 @@ from typing import TYPE_CHECKING, Final
 
 from duco_server.domain.pools import verify_pool_secret
 from duco_server.gateway.health import HttpRequest, HttpResponse
+from duco_server.gateway.ratelimit import (
+    DEFAULT_POOL_AUTH_FAILURE_POLICY,
+    DEFAULT_POOL_SYNC_POLICY,
+    RateLimitPolicy,
+    pool_rate_identity,
+)
 from duco_server.infra.metrics import Metrics
 from duco_server.infra.pool_settlement import PoolSettlementService
 from duco_server.infra.repos.pools import PoolsRepository
@@ -94,6 +101,15 @@ class PoolSyncHttpHandler:
         query = request.query
         pool_id = query.get("identifier", "").strip()
         name = query.get("name", "").strip()
+        client_ip = _client_ip(request)
+        if self._rate_limiter is not None:
+            ip_limited = await self._rate_limiter.check(
+                "pool_http_ip",
+                client_ip,
+                policy=DEFAULT_POOL_SYNC_POLICY,
+            )
+            if not ip_limited.allowed:
+                return _json(429, False, "Too many requests")
         if not pool_id:
             return _json(200, False, "No pool ID")
         if not name:
@@ -105,19 +121,6 @@ class PoolSyncHttpHandler:
                 False,
                 "Invalid name or pool ID or the name does not match the identifier",
             )
-        if self._rate_limiter is not None:
-            from duco_server.gateway.ratelimit import RateLimitPolicy
-
-            limited = await self._rate_limiter.check(
-                "pool_http",
-                pool_id,
-                policy=RateLimitPolicy(
-                    capacity=POOL_HTTP_RATE_CAPACITY,
-                    refill_per_second=POOL_HTTP_RATE_REFILL_PER_SECOND,
-                ),
-            )
-            if not limited.allowed:
-                return _json(429, False, "Too many requests")
         pool_secret = ""
         auth_lookup = getattr(self._pools, "get_pool_auth", None)
         if callable(auth_lookup):
@@ -125,9 +128,28 @@ class PoolSyncHttpHandler:
             if auth is None:
                 return _json(200, False, "Invalid pool credentials")
             if auth.secret_hash is not None:
+                if self._rate_limiter is not None:
+                    fail_limited = await self._rate_limiter.check(
+                        "pool_http_fail",
+                        client_ip,
+                        policy=DEFAULT_POOL_AUTH_FAILURE_POLICY,
+                    )
+                    if not fail_limited.allowed:
+                        return _json(429, False, "Too many requests")
                 pool_secret = request.headers.get("x-pool-secret", "").strip()
                 if not pool_secret or not verify_pool_secret(pool_secret, auth.secret_hash):
                     return _json(200, False, "Invalid pool credentials")
+        if self._rate_limiter is not None:
+            limited = await self._rate_limiter.check(
+                "pool_http",
+                pool_rate_identity(pool_id),
+                policy=RateLimitPolicy(
+                    capacity=POOL_HTTP_RATE_CAPACITY,
+                    refill_per_second=POOL_HTTP_RATE_REFILL_PER_SECOND,
+                ),
+            )
+            if not limited.allowed:
+                return _json(429, False, "Too many requests")
         try:
             port = int(query.get("port", "0"))
             block_increase = int(query.get("blockIncrease", "0"))
@@ -190,7 +212,14 @@ class PoolSyncHttpHandler:
                     or not re.fullmatch(r"[0-9a-fA-F]{64}", signature)
                 ):
                     return _json(200, False, "Invalid settlement signature")
-                message = f"{pool_id}\n{batch_id}\n{nonce}\n".encode() + rewards_bytes
+                message = _settlement_signature_message(
+                    pool_id,
+                    batch_id,
+                    nonce,
+                    query,
+                    rewards_bytes,
+                    workers_bytes,
+                )
                 expected = hmac.new(
                     pool_secret.encode("utf-8"),
                     message,
@@ -210,7 +239,13 @@ class PoolSyncHttpHandler:
                 )
             except Exception:
                 logger.exception("pool settlement upload failed for %s", target.name)
+                if pool_secret:
+                    await self._release_nonce(pool_id, request)
                 return _json(200, False, "Sync error: settlement failed")
+            except asyncio.CancelledError:
+                if pool_secret:
+                    await asyncio.shield(self._release_nonce(pool_id, request))
+                raise
             if not await self._record_sync(
                 pool_id, host, port, cpu, ram, connections, block_increase
             ):
@@ -231,6 +266,15 @@ class PoolSyncHttpHandler:
         if not await self._record_sync(pool_id, host, port, cpu, ram, connections, block_increase):
             return _json(200, False, "Invalid name or pool ID")
         return _json(200, True, "SyncOK")
+
+    async def _release_nonce(self, pool_id: str, request: HttpRequest) -> None:
+        release_nonce = getattr(self._pools, "release_settlement_nonce", None)
+        nonce = request.headers.get("x-pool-nonce", "").strip()
+        if callable(release_nonce) and nonce:
+            try:
+                await release_nonce(pool_id, nonce)
+            except Exception:
+                logger.warning("failed to release settlement nonce", exc_info=True)
 
     async def _record_sync(
         self,
@@ -256,6 +300,29 @@ class PoolSyncHttpHandler:
             target = await self._pools.get_settlement_target(pool_id)
             self._metrics.record_pool_sync(target.name if target is not None else "unknown")
         return True
+
+
+def _client_ip(request: HttpRequest) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    parts = [part.strip() for part in forwarded.split(",") if part.strip()]
+    if parts:
+        return parts[-1]
+    return "unknown"
+
+
+def _settlement_signature_message(
+    pool_id: str,
+    batch_id: str,
+    nonce: str,
+    query: dict[str, str],
+    rewards_bytes: bytes,
+    workers_bytes: bytes | None,
+) -> bytes:
+    telemetry = "\n".join(
+        query.get(key, "") for key in ("name", "port", "blockIncrease", "cpu", "ram", "connections")
+    )
+    header = f"{pool_id}\n{batch_id}\n{nonce}\n{telemetry}\n".encode()
+    return header + rewards_bytes + b"\n" + (workers_bytes or b"")
 
 
 def _reject_json_constant(value: str) -> object:

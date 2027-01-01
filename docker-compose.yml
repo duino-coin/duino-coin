@@ -100,6 +100,7 @@ services:
       EXPORTER_JAILED_FILE: /data/config/jailed.txt
       BACKUP_TOOL: pg_dump
       BACKUP_DIR: /backups
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
     command: ["arq", "duco_server.workers.tasks.WorkerSettings"]
     depends_on:
       migrate:

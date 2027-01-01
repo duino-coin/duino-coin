@@ -186,6 +186,7 @@ async def test_pools_outputs_empty_and_registered_tables() -> None:
                 connections=7,
                 lastsync=synced_at,
                 disabled=False,
+                secret_configured=True,
             ),
             PoolSummary(
                 identifier="pool-2",
@@ -200,6 +201,7 @@ async def test_pools_outputs_empty_and_registered_tables() -> None:
                 connections=0,
                 lastsync=None,
                 disabled=True,
+                secret_configured=True,
             ),
         )
     )

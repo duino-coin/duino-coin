@@ -31,6 +31,7 @@ class PoolSummary:
     connections: int
     lastsync: datetime | None
     disabled: bool
+    secret_configured: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,6 +41,7 @@ class PoolSettlementTarget:
     identifier: str
     name: str
     host: str
+    migrated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +171,15 @@ class PoolsRepository:
             )
         return True
 
+    async def release_settlement_nonce(self, pool_identifier: str, nonce: str) -> None:
+        """Release a reserved nonce after a failed settlement."""
+        async with self._database.acquire() as connection:
+            await connection.execute(
+                "DELETE FROM pool_settlement_nonces WHERE pool_identifier = $1 AND nonce = $2",
+                pool_identifier,
+                nonce,
+            )
+
     async def get_pool_name(self, identifier: str) -> str | None:
         """Return the public pool name for an enabled pool, or None when unavailable."""
         async with self._database.acquire() as connection:
@@ -232,7 +243,8 @@ class PoolsRepository:
         """Return the pool host/name for settlement fetches, or None when unavailable."""
         async with self._database.acquire() as connection:
             rows = await connection.fetch(
-                "SELECT identifier, name, COALESCE(host, host(ip)) AS host "
+                "SELECT identifier, name, COALESCE(host, host(ip)) AS host, "
+                "(secret_hash IS NOT NULL) AS migrated "
                 "FROM pools WHERE identifier = $1 AND NOT disabled",
                 identifier,
             )
@@ -243,6 +255,7 @@ class PoolsRepository:
             identifier=str(row["identifier"]),
             name=str(row["name"]),
             host=str(row["host"]),
+            migrated=bool(row["migrated"]),
         )
 
     async def list_for_export(self) -> tuple[PoolExportRow, ...]:
@@ -281,7 +294,8 @@ class PoolsRepository:
         async with self._database.acquire() as connection:
             rows = await connection.fetch(
                 "SELECT identifier, name, host, host(ip) AS ip, port, status, "
-                "hidden, cpu, ram, connections, lastsync, disabled "
+                "hidden, cpu, ram, connections, lastsync, disabled, "
+                "(secret_hash IS NOT NULL) AS secret_configured "
                 "FROM pools "
                 "ORDER BY identifier"
             )
@@ -299,6 +313,7 @@ class PoolsRepository:
                 connections=int(row["connections"]),
                 lastsync=row["lastsync"],
                 disabled=bool(row["disabled"]),
+                secret_configured=bool(row["secret_configured"]),
             )
             for row in rows
         )

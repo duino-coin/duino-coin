@@ -327,6 +327,7 @@ def _service(
                 connections=5,
                 lastsync=None,
                 disabled=False,
+                secret_configured=True,
             ),
         ]
     )

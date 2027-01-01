@@ -148,6 +148,40 @@ def test_pg_dump_builds_command_and_verifies_latest_dump(tmp_path: Path) -> None
     )
 
 
+def test_pg_dump_keeps_password_out_of_command_and_outcome(tmp_path: Path) -> None:
+    import asyncio
+
+    captured_env: list[dict[str, str] | None] = []
+
+    class EnvRunner:
+        async def run(self, command: Sequence[str]) -> CommandResult:
+            return CommandResult(returncode=0, stdout="", stderr="")
+
+        async def run_with_env(
+            self,
+            command: Sequence[str],
+            env: object,
+        ) -> CommandResult:
+            del command
+            captured_env.append(dict(env))  # type: ignore[arg-type]
+            return CommandResult(returncode=0, stdout="", stderr="")
+
+    worker = BackupWorker(
+        tool=BackupTool.PGDUMP,
+        runner=EnvRunner(),
+        database_url="postgresql://duco:supersecret@db/duco",
+        backup_dir=tmp_path,
+        clock=lambda: TUESDAY,
+    )
+    command = worker.build_command(BackupKind.FULL)
+    assert "supersecret" not in " ".join(command)
+    outcome = asyncio.run(worker.run_once(kind=BackupKind.FULL))
+    assert outcome is not None
+    assert outcome.succeeded is True
+    assert "supersecret" not in " ".join(outcome.command)
+    assert captured_env == [{"PGPASSWORD": "supersecret"}]
+
+
 def test_walg_requires_pgdata_before_running() -> None:
     worker = _worker(FakeRunner(), tool=BackupTool.WALG)
 

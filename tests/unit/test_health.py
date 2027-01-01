@@ -126,6 +126,17 @@ async def test_metrics_require_configured_bearer_token() -> None:
         await no_token.close()
 
 
+def test_health_rate_limiter_bounds_probe_bursts() -> None:
+    from duco_server.gateway.health import _HealthRateLimiter
+
+    limiter = _HealthRateLimiter(capacity=2, refill_per_second=1.0)
+    assert limiter.allow("127.0.0.1", now=0.0) is True
+    assert limiter.allow("127.0.0.1", now=0.0) is True
+    assert limiter.allow("127.0.0.1", now=0.0) is False
+    assert limiter.allow("127.0.0.1", now=1.0) is True
+    assert limiter.allow("10.0.0.2", now=1.0) is True
+
+
 async def test_health_server_handles_ready_check_exceptions() -> None:
     async def failing() -> bool:
         raise RuntimeError("db down")

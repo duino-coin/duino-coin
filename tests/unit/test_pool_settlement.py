@@ -305,6 +305,33 @@ async def test_http_scheme_host_is_not_doubled() -> None:
     ]
 
 
+async def test_migrated_pool_settlement_requires_https() -> None:
+    http_target = PoolSettlementTarget(
+        identifier="pool-1",
+        name="Pool One",
+        host="http://pool.example",
+        migrated=True,
+    )
+    with pytest.raises(PoolSettlementError, match="https"):
+        await _settle(
+            _transport(rewards=REWARDS_PAYLOAD),
+            target=http_target,
+        )
+
+    seen_urls: list[str] = []
+    https_default = PoolSettlementTarget(
+        identifier="pool-1",
+        name="Pool One",
+        host="pool.example",
+        migrated=True,
+    )
+    await _settle(
+        _transport(rewards=REWARDS_PAYLOAD, workers={}, seen_urls=seen_urls),
+        target=https_default,
+    )
+    assert seen_urls[0] == "https://pool.example/rewards_Pool%20One.json"
+
+
 def test_parse_reward_batch_rejects_invalid_batches_and_skips_bad_entries() -> None:
     batch = parse_reward_batch(REWARDS_PAYLOAD)
     assert batch.batch_id == "batch-1"
