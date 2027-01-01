@@ -8,7 +8,12 @@ from typing import Final
 
 from pydantic import SecretStr
 
-from duco_server.domain.accounts import is_banned, verify_and_upgrade_password
+from duco_server.domain.accounts import (
+    hash_password,
+    is_banned,
+    verify_and_upgrade_password,
+    verify_password,
+)
 from duco_server.gateway.protocol import DisconnectCommand, LoginCommand
 from duco_server.gateway.ratelimit import RateLimiter
 from duco_server.gateway.sessions import SessionStore
@@ -16,11 +21,12 @@ from duco_server.infra.repos.users import UserRepository
 
 LOGIN_OK_RESPONSE: Final = "OK"
 LOGIN_RATE_LIMITED_RESPONSE: Final = "NO,Too many failed attempts, try again later"
-LOGIN_INVALID_RESPONSE: Final = "NO,Invalid password"
-LOGIN_UNKNOWN_USER_RESPONSE: Final = "NO,This account doesn't exist"
+LOGIN_INVALID_RESPONSE: Final = "NO,Invalid username or password"
+LOGIN_UNKNOWN_USER_RESPONSE: Final = LOGIN_INVALID_RESPONSE
 LOGIN_BANNED_RESPONSE: Final = "NO,This account is banned"
 DISCONNECT_INVALID_AUTH_RESPONSE: Final = "NO,Incorrect password"
 DISCONNECT_DISABLED_RESPONSE: Final = "NO,Admin commands disabled"
+_DUMMY_PASSWORD_HASH: Final = hash_password("timing-equalization-only")
 
 
 class LoginStatus(StrEnum):
@@ -104,6 +110,7 @@ class AuthHandler:
 
         record = await self._users.get_auth_record(command.username)
         if record is None:
+            await asyncio.to_thread(verify_password, command.password, _DUMMY_PASSWORD_HASH)
             return LoginResult(
                 status=LoginStatus.UNKNOWN_USER,
                 response=LOGIN_UNKNOWN_USER_RESPONSE,

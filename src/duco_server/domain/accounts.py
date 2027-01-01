@@ -11,6 +11,7 @@ from argon2.exceptions import InvalidHashError, VerificationError
 USERNAME_PATTERN: Final = r"^[A-Za-z0-9_-]{1,64}$"
 MAX_EMAIL_LENGTH: Final = 254
 MAX_PASSWORD_BYTES: Final = 1024
+MIN_PASSWORD_BYTES: Final = 8
 MAX_BCRYPT_PASSWORD_BYTES: Final = 72
 
 _USERNAME_RE: Final = re.compile(USERNAME_PATTERN)
@@ -54,22 +55,28 @@ def normalize_email(email: str) -> str:
     return normalized
 
 
-def validate_new_password(password: str) -> str:
-    """Validate a password before hashing."""
+def _validate_password_bytes(password: str, *, enforce_minimum: bool) -> str:
     if not password:
         raise InvalidPasswordError("password must not be empty")
     try:
         encoded = password.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise InvalidPasswordError("password is not valid UTF-8") from exc
+    if enforce_minimum and len(encoded) < MIN_PASSWORD_BYTES:
+        raise InvalidPasswordError("password must be at least 8 bytes")
     if len(encoded) > MAX_PASSWORD_BYTES:
         raise InvalidPasswordError("password exceeds the 1024-byte limit")
     return password
 
 
+def validate_new_password(password: str) -> str:
+    """Validate a new/changed password before hashing (minimum length policy)."""
+    return _validate_password_bytes(password, enforce_minimum=True)
+
+
 def hash_password(password: str) -> str:
-    """Hash a password with Argon2id and return the encoded hash."""
-    validated = validate_new_password(password)
+    """Hash a password with Argon2id; legacy short passwords may still be upgraded."""
+    validated = _validate_password_bytes(password, enforce_minimum=False)
     return _PASSWORD_HASHER.hash(validated)
 
 

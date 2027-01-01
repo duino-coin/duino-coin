@@ -133,12 +133,19 @@ async def test_health_server_exposes_prometheus_metrics() -> None:
 
     metrics = Metrics()
     metrics.set_ready(True)
-    server = HealthServer(port=0, ready_check=ready, metrics=metrics)
+    from pydantic import SecretStr
+
+    server = HealthServer(
+        port=0,
+        ready_check=ready,
+        metrics=metrics,
+        metrics_token=SecretStr("metrics-token"),
+    )
     await server.start()
     try:
         reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
         try:
-            writer.write(b"GET /metrics HTTP/1.1\r\n\r\n")
+            writer.write(b"GET /metrics HTTP/1.1\r\nAuthorization: Bearer metrics-token\r\n\r\n")
             await writer.drain()
             response = (await asyncio.wait_for(reader.read(), timeout=2.0)).decode("latin-1")
         finally:

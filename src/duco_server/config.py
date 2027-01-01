@@ -91,6 +91,7 @@ class Settings(BaseSettings):
     ports: str = "2806-2815"
     health_host: str = "127.0.0.1"
     health_port: int | None = None
+    metrics_token: SecretStr | None = None
     trusted_proxy_cidrs: str = ""
     tls_certfile: str | None = None
     tls_keyfile: str | None = None
@@ -141,6 +142,13 @@ class Settings(BaseSettings):
     @classmethod
     def _trusted_proxies_are_valid(cls, value: str) -> str:
         parse_cidrs(value)
+        return value
+
+    @field_validator("metrics_token", mode="before")
+    @classmethod
+    def _empty_metrics_token_is_unset(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
         return value
 
     @field_validator("health_host")
@@ -238,10 +246,11 @@ class BackupSettings(BaseSettings):
         extra="ignore",
     )
 
-    backup_tool: Literal["pgbackrest", "wal-g"] = "pgbackrest"
+    backup_tool: Literal["pgbackrest", "wal-g", "pg_dump"] = "pgbackrest"
     backup_stanza: str = "duco"
     backup_pgdata: str | None = None
     backup_binary: str | None = None
+    backup_dir: str = "/backups"
 
     @field_validator("backup_stanza")
     @classmethod
@@ -259,6 +268,17 @@ class BackupSettings(BaseSettings):
     def _optional_paths_are_non_empty(cls, value: str | None) -> str | None:
         if value is not None and (not value.strip() or value.strip() != value):
             raise ValueError("backup paths must not be empty or padded with whitespace")
+        return value
+
+    @field_validator("backup_dir")
+    @classmethod
+    def _backup_dir_is_valid(cls, value: str) -> str:
+        if (
+            not value
+            or value.strip() != value
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)
+        ):
+            raise ValueError("backup directory must be a non-empty single line")
         return value
 
 

@@ -43,6 +43,13 @@ class PoolSettlementTarget:
 
 
 @dataclass(frozen=True, slots=True)
+class PoolAuthRecord:
+    """Pool authentication material; NULL secret_hash means legacy identifier auth."""
+
+    secret_hash: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class PoolExportRow:
     """Legacy `pools_database.db :: PoolList` row materialized by the exporter."""
 
@@ -77,12 +84,14 @@ class PoolsRepository:
         host: str,
         port: int,
         hidden: bool,
+        secret_hash: str | None = None,
     ) -> PoolRegistrationOutcome:
         """Insert a new pool, reporting duplicate identifiers without modifying them."""
         async with self._database.acquire() as connection:
             inserted = await connection.fetchval(
-                "INSERT INTO pools (identifier, name, host, ip, port, hidden, status) "
-                "VALUES ($1, $2, $3, $4, $5, $6, 'False') "
+                "INSERT INTO pools "
+                "(identifier, name, host, ip, port, hidden, status, secret_hash) "
+                "VALUES ($1, $2, $3, $4, $5, $6, 'False', $7) "
                 "ON CONFLICT (identifier) DO NOTHING "
                 "RETURNING identifier",
                 identifier,
@@ -91,6 +100,7 @@ class PoolsRepository:
                 _parse_ip_address(host),
                 port,
                 hidden,
+                secret_hash,
             )
         if inserted is None:
             return PoolRegistrationOutcome.ALREADY_EXISTS
@@ -114,6 +124,50 @@ class PoolsRepository:
                 identifier,
             )
         return updated is not None
+
+    async def get_pool_auth(self, identifier: str) -> PoolAuthRecord | None:
+        """Return the secret hash for an enabled pool, or None when unavailable."""
+        async with self._database.acquire() as connection:
+            row = await connection.fetchrow(
+                "SELECT secret_hash FROM pools WHERE identifier = $1 AND NOT disabled",
+                identifier,
+            )
+        if row is None:
+            return None
+        secret_hash = row["secret_hash"]
+        return PoolAuthRecord(None if secret_hash is None else str(secret_hash))
+
+    async def set_pool_secret_hash(self, identifier: str, secret_hash: str) -> bool:
+        """Enable per-pool secret authentication (or rotate its secret)."""
+        async with self._database.acquire() as connection:
+            updated = await connection.fetchval(
+                "UPDATE pools SET secret_hash = $2 "
+                "WHERE identifier = $1 AND NOT disabled "
+                "RETURNING identifier",
+                identifier,
+                secret_hash,
+            )
+        return updated is not None
+
+    async def consume_settlement_nonce(self, pool_identifier: str, nonce: str) -> bool:
+        """Record a one-time settlement nonce; False when it was already used."""
+        async with self._database.transaction() as connection:
+            inserted = await connection.fetchval(
+                "INSERT INTO pool_settlement_nonces (pool_identifier, nonce) "
+                "VALUES ($1, $2) "
+                "ON CONFLICT (pool_identifier, nonce) DO NOTHING "
+                "RETURNING nonce",
+                pool_identifier,
+                nonce,
+            )
+            if inserted is None:
+                return False
+            await connection.execute(
+                "DELETE FROM pool_settlement_nonces "
+                "WHERE pool_identifier = $1 AND created_at < now() - interval '7 days'",
+                pool_identifier,
+            )
+        return True
 
     async def get_pool_name(self, identifier: str) -> str | None:
         """Return the public pool name for an enabled pool, or None when unavailable."""

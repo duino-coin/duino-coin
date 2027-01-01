@@ -17,7 +17,7 @@ from duco_server.domain.accounts import (
     verify_password,
 )
 from duco_server.gateway.protocol import ChangePasswordCommand, RegisterCommand
-from duco_server.gateway.ratelimit import RateLimiter
+from duco_server.gateway.ratelimit import RateLimiter, RateLimitPolicy
 from duco_server.gateway.sessions import SessionStore
 from duco_server.infra.repos.users import CreateUserOutcome, UserRepository
 
@@ -38,6 +38,8 @@ CHGP_INVALID_CREDENTIAL_RESPONSE: Final = "NO,Invalid password"
 CHGP_RATE_LIMITED_RESPONSE: Final = "NO,Too many attempts, try again later"
 
 MAX_PASSWORD_CHANGE_ATTEMPTS: Final = 3
+REGISTER_NAME_POLICY: Final = RateLimitPolicy(capacity=5, refill_per_second=0.05)
+REGISTER_EMAIL_POLICY: Final = RateLimitPolicy(capacity=5, refill_per_second=0.05)
 
 
 class RegisterStatus(StrEnum):
@@ -140,6 +142,20 @@ class AccountHandler:
                 status=RegisterStatus.INVALID_EMAIL,
                 response=REGISTER_INVALID_EMAIL_RESPONSE,
             )
+
+        check = getattr(self._rate_limiter, "check", None)
+        if callable(check):
+            for scope, key, policy in (
+                ("register_name", username.lower(), REGISTER_NAME_POLICY),
+                ("register_email", email.lower(), REGISTER_EMAIL_POLICY),
+            ):
+                limited = await check(scope, key, policy=policy)
+                if not limited.allowed:
+                    return RegisterResult(
+                        status=RegisterStatus.RATE_LIMITED,
+                        response=REGISTER_RATE_LIMITED_RESPONSE,
+                        retry_after_seconds=limited.retry_after_seconds,
+                    )
 
         password_hash = await asyncio.to_thread(hash_password, password)
         outcome = await self._users.create_user(

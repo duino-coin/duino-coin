@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -11,6 +12,7 @@ import sqlite3
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from contextlib import suppress as contextlib_suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -149,6 +151,8 @@ def _write_transaction(path: Path) -> Iterator[sqlite3.Connection]:
         isolation_level=None,
     )
     try:
+        with contextlib_suppress(OSError):
+            os.chmod(path, 0o600)
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA synchronous=NORMAL")
         connection.execute("BEGIN IMMEDIATE")
@@ -234,7 +238,7 @@ def write_transactions_db(
                     row.tx_hash,
                     row.memo,
                     row.id,
-                    row.ip_addr,
+                    None,
                 )
                 for row in rows
             ],
@@ -556,7 +560,7 @@ def write_gift_cards_db(path: Path, rows: Sequence[GiftCardRow]) -> int:
                     _legacy_epoch(row.ts),
                     row.username,
                     float(row.value),
-                    row.key,
+                    hashlib.sha256(row.key.encode("utf-8")).hexdigest(),
                 )
                 for row in rows
             ],
@@ -601,7 +605,7 @@ def write_alt_accounts_db(
             "INSERT INTO alt_accounts (ip_addr, usernames, change) VALUES (?, ?, ?)",
             [
                 (
-                    row.ip_addr,
+                    hashlib.sha256(row.ip_addr.encode("utf-8")).hexdigest()[:32],
                     row.usernames,
                     _legacy_epoch(row.changed_at) or 1718727556,
                 )
@@ -711,6 +715,8 @@ def _atomic_write_text(path: Path, text: str) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary_path, path)
+        with contextlib_suppress(OSError):
+            os.chmod(path, 0o600)
     except Exception:
         temporary_path.unlink(missing_ok=True)
         raise

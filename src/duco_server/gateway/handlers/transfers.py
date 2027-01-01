@@ -15,6 +15,7 @@ from duco_server.domain.transactions import (
 )
 from duco_server.gateway.balance_cache import BalanceCache
 from duco_server.gateway.protocol import SendCommand
+from duco_server.gateway.ratelimit import DEFAULT_SEND_POLICY, RateLimiter
 from duco_server.gateway.sessions import SessionStore
 from duco_server.infra.repos.transactions import (
     TransactionRepository,
@@ -32,6 +33,7 @@ SEND_SENDER_NOT_FOUND_RESPONSE: Final = "NO,Sender doesn't exist"
 SEND_RECIPIENT_NOT_FOUND_RESPONSE: Final = "NO,Recipient doesn't exist"
 SEND_INSUFFICIENT_FUNDS_RESPONSE: Final = "NO,Incorrect amount"
 SEND_BANNED_RESPONSE: Final = "NO,This account is banned"
+SEND_RATE_LIMITED_RESPONSE: Final = "NO,Too many attempts, try again later"
 SEND_SUCCESS_PREFIX: Final = "OK,Successfully transferred funds"
 
 
@@ -48,6 +50,7 @@ class SendStatus(StrEnum):
     RECIPIENT_NOT_FOUND = "recipient_not_found"
     INSUFFICIENT_FUNDS = "insufficient_funds"
     BANNED = "banned"
+    RATE_LIMITED = "rate_limited"
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,10 +74,12 @@ class SendHandler:
         sessions: SessionStore,
         transactions: TransactionRepository,
         balances: BalanceCache,
+        rate_limiter: RateLimiter | None = None,
     ) -> None:
         self._sessions = sessions
         self._transactions = transactions
         self._balances = balances
+        self._rate_limiter = rate_limiter
 
     async def handle_send(
         self,
@@ -91,6 +96,17 @@ class SendHandler:
                 response=SEND_NOT_LOGGED_IN_RESPONSE,
             )
 
+        if self._rate_limiter is not None:
+            limited = await self._rate_limiter.check(
+                "send",
+                session.username,
+                policy=DEFAULT_SEND_POLICY,
+            )
+            if not limited.allowed:
+                return SendResult(
+                    status=SendStatus.RATE_LIMITED,
+                    response=SEND_RATE_LIMITED_RESPONSE,
+                )
         try:
             request = build_transfer_request(
                 sender=session.username,

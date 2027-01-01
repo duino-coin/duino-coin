@@ -10,6 +10,12 @@ from decimal import Decimal
 
 from duco_server.config import get_admin_settings
 from duco_server.domain.accounts import InvalidUsernameError, validate_username
+from duco_server.domain.pools import (
+    InvalidPoolIdentifierError,
+    generate_pool_secret,
+    hash_pool_secret,
+    validate_pool_identifier,
+)
 from duco_server.gateway.sessions import SessionStore
 from duco_server.infra.db import Database
 from duco_server.infra.moderation_lists import ModerationFiles
@@ -56,6 +62,12 @@ def build_parser() -> argparse.ArgumentParser:
         ip_parser.add_argument("ip")
 
     subparsers.add_parser("pools", help="list registered pools")
+
+    pool_secret_parser = subparsers.add_parser(
+        "pool-secret",
+        help="generate and install a per-pool secret (prints it once)",
+    )
+    pool_secret_parser.add_argument("identifier")
     return parser
 
 
@@ -108,6 +120,19 @@ async def execute_command(
             else ("removed" if changed else "unchanged")
         )
         output(f"{args.command} {target}: {state}")
+        return 0
+    if args.command == "pool-secret":
+        try:
+            identifier = validate_pool_identifier(args.identifier)
+        except InvalidPoolIdentifierError:
+            output("Invalid pool identifier")
+            return 2
+        secret = generate_pool_secret()
+        updated = await pools.set_pool_secret_hash(identifier, hash_pool_secret(secret))
+        if not updated:
+            output(f"Pool not found or disabled: {identifier}")
+            return 1
+        output(f"Pool {identifier} secret (shown once): {secret}")
         return 0
     if args.command == "pools":
         summaries = await pools.list_pools()

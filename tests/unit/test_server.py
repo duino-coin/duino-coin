@@ -244,13 +244,20 @@ class FakePools:
         command: object,
         *,
         pool_identifier: str | None = None,
+        ip_addr: str | None = None,
     ) -> str:
         identifier = getattr(command, "identifier", "")
-        del pool_identifier
+        del pool_identifier, ip_addr
         self.logout_calls.append(str(identifier))
         return self.logout_response
 
-    async def handle_login(self, command: PoolLoginCommand) -> PoolLoginResult:
+    async def handle_login(
+        self,
+        command: PoolLoginCommand,
+        *,
+        ip_addr: str | None = None,
+    ) -> PoolLoginResult:
+        del ip_addr
         self.login_calls.append(command)
         identifier = command.payload.identifier if self.login_response == "LoginOK" else None
         return PoolLoginResult(response=self.login_response, identifier=identifier)
@@ -260,7 +267,9 @@ class FakePools:
         command: PoolSyncCommand,
         *,
         pool_identifier: str | None,
+        ip_addr: str | None = None,
     ) -> str:
+        del ip_addr
         self.sync_calls.append((command, pool_identifier))
         if pool_identifier is None:
             return "No PoolID provided"
@@ -285,6 +294,9 @@ class FakePools:
         del ip_addr
         self.remove_calls.append(command)
         return self.remove_response
+
+    async def handle_logout_placeholder(self) -> None:
+        return None
 
 
 @dataclass

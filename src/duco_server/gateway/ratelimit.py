@@ -4,6 +4,7 @@ import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from ipaddress import IPv6Address, IPv6Network, ip_address
 from typing import Final
 
 from redis.asyncio import Redis as AsyncRedis
@@ -113,6 +114,25 @@ DEFAULT_USER_POLICY: Final = RateLimitPolicy(
     capacity=DEFAULT_USER_CAPACITY,
     refill_per_second=DEFAULT_USER_REFILL_PER_SECOND,
 )
+DEFAULT_SEND_POLICY: Final = RateLimitPolicy(
+    capacity=30,
+    refill_per_second=1.0,
+)
+DEFAULT_POOL_SYNC_POLICY: Final = RateLimitPolicy(
+    capacity=120,
+    refill_per_second=2.0,
+)
+
+
+def limit_ip_identity(ip_addr: str) -> str:
+    """Collapse IPv6 addresses to their /64 so rotating addresses cannot bypass limits."""
+    try:
+        address = ip_address(ip_addr.strip())
+    except (AttributeError, ValueError):
+        return ip_addr
+    if isinstance(address, IPv6Address):
+        return str(IPv6Network((address, 64), strict=False))
+    return str(address)
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +163,7 @@ class RateLimiter:
     async def check_ip(self, ip_addr: str, *, cost: int = 1) -> RateLimitResult:
         """Consume tokens from the per-IP bucket."""
         return await self._consume(
-            rate_limit_key("ip", ip_addr),
+            rate_limit_key("ip", limit_ip_identity(ip_addr)),
             self._ip_policy,
             cost=cost,
         )
@@ -228,7 +248,7 @@ class ConnectionLimiter:
         raw_result: object = await self._redis.eval(
             _ACQUIRE_CONNECTION_SCRIPT,
             1,
-            rate_limit_key("conn", ip_addr),
+            rate_limit_key("conn", limit_ip_identity(ip_addr)),
             str(self._max_connections),
             str(self._ttl_seconds),
         )
@@ -241,7 +261,7 @@ class ConnectionLimiter:
         raw_result: object = await self._redis.eval(
             _RELEASE_CONNECTION_SCRIPT,
             1,
-            rate_limit_key("conn", ip_addr),
+            rate_limit_key("conn", limit_ip_identity(ip_addr)),
         )
         if not isinstance(raw_result, int):
             raise RuntimeError("unexpected connection release script response")
@@ -251,7 +271,7 @@ class ConnectionLimiter:
         raw_result: object = await self._redis.eval(
             _RENEW_CONNECTION_SCRIPT,
             1,
-            rate_limit_key("conn", ip_addr),
+            rate_limit_key("conn", limit_ip_identity(ip_addr)),
             str(self._ttl_seconds),
         )
         if not isinstance(raw_result, int):

@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from typing import Final
+from typing import Final, Protocol
 from urllib.parse import quote
 
 import httpx
@@ -36,6 +36,12 @@ MAX_SETTLEMENT_PAYLOAD_BYTES: Final = 1024 * 1024
 
 class PoolSettlementError(RuntimeError):
     """A pool settlement endpoint returned unusable data."""
+
+
+class BalanceInvalidator(Protocol):
+    """Minimal balance-cache interface used after credits."""
+
+    async def invalidate(self, username: str) -> None: ...
 
 
 class _RewardEntryPayload(BaseModel):
@@ -305,12 +311,14 @@ class PoolSettlementService:
         transactions: TransactionRepository,
         registry: MinerRegistryWorker,
         client: httpx.AsyncClient,
+        balances: BalanceInvalidator | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._pools = pools
         self._transactions = transactions
         self._registry = registry
         self._client = client
+        self._balances = balances
         self._clock = clock
 
     async def settle(self, pool_id: str) -> PoolSettlementResult | None:
@@ -364,6 +372,12 @@ class PoolSettlementService:
             pool_name=pool_name,
             batch=batch,
         )
+        if self._balances is not None and credit.credited:
+            for username in {entry.username for entry in batch.entries}:
+                try:
+                    await self._balances.invalidate(username)
+                except Exception:
+                    logger.warning("failed to invalidate balance cache for %s", username)
         workers_settled = 0
         workers_skipped = 0
         if workers_payload is not None:

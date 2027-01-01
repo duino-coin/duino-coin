@@ -84,6 +84,48 @@ async def test_health_server_errors_and_methods() -> None:
         await server.close()
 
 
+async def test_metrics_require_configured_bearer_token() -> None:
+    from pydantic import SecretStr
+
+    from duco_server.infra.metrics import Metrics
+
+    async def ready() -> bool:
+        return True
+
+    metrics = Metrics()
+    server = HealthServer(
+        host="127.0.0.1",
+        port=0,
+        ready_check=ready,
+        metrics=metrics,
+        metrics_token=SecretStr("token-1"),
+    )
+    await server.start()
+    try:
+        hidden = await _http(server.port, b"GET /metrics HTTP/1.1\r\n\r\n")
+        assert hidden.startswith("HTTP/1.1 401 Unauthorized\r\n")
+        wrong = await _http(
+            server.port,
+            b"GET /metrics HTTP/1.1\r\nAuthorization: Bearer bad\r\n\r\n",
+        )
+        assert wrong.startswith("HTTP/1.1 401 Unauthorized\r\n")
+        ok = await _http(
+            server.port,
+            b"GET /metrics HTTP/1.1\r\nAuthorization: Bearer token-1\r\n\r\n",
+        )
+        assert ok.startswith("HTTP/1.1 200 OK\r\n")
+    finally:
+        await server.close()
+
+    no_token = HealthServer(host="127.0.0.1", port=0, ready_check=ready, metrics=metrics)
+    await no_token.start()
+    try:
+        disabled = await _http(no_token.port, b"GET /metrics HTTP/1.1\r\n\r\n")
+        assert disabled.startswith("HTTP/1.1 404 Not Found\r\n")
+    finally:
+        await no_token.close()
+
+
 async def test_health_server_handles_ready_check_exceptions() -> None:
     async def failing() -> bool:
         raise RuntimeError("db down")

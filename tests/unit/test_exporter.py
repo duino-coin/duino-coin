@@ -175,7 +175,7 @@ def test_sqlite_writers_create_wal_snapshots_with_legacy_columns(tmp_path: Path)
             "abc123",
             "rent",
             10,
-            "127.0.0.1",
+            None,
         )
     ]
     assert [column[1] for column in _rows(transactions, "PRAGMA table_info(Transactions)")] == [
@@ -200,7 +200,7 @@ def test_sqlite_writers_create_wal_snapshots_with_legacy_columns(tmp_path: Path)
             12.5,
             "abc123",
             "rent",
-            "127.0.0.1",
+            None,
         )
     ]
     assert _rows(
@@ -651,11 +651,17 @@ def test_legacy_read_model_writers_create_app_sqlite_files(tmp_path: Path) -> No
         users_db,
         "SELECT username, password, miner_password, balance, created, rig_verified FROM Users",
     ) == [("alice", "", None, 12.5, "29/12/2026 12:00:00", "yes@1798545600.0@admin")]
-    assert _rows(cards_db, "SELECT key, username, value FROM Cards") == [("KEY1", "alice", 5.0)]
+    card_rows = _rows(cards_db, "SELECT key, username, value FROM Cards")
+    assert len(card_rows) == 1
+    assert card_rows[0][0] != "KEY1"
+    assert len(card_rows[0][0]) == 64
+    assert card_rows[0][1:] == ("alice", 5.0)
     assert _rows(limits_db, "SELECT username, exlimit FROM Limits") == [("alice", 500.0)]
-    assert _rows(alts_db, "SELECT ip_addr, usernames, change FROM alt_accounts") == [
-        ("127.0.0.1", "alice,bob", int(NOW.timestamp()))
-    ]
+    alt_rows = _rows(alts_db, "SELECT ip_addr, usernames, change FROM alt_accounts")
+    assert len(alt_rows) == 1
+    assert alt_rows[0][0] != "127.0.0.1"
+    assert len(alt_rows[0][0]) == 32
+    assert alt_rows[0][1:] == ("alice,bob", int(NOW.timestamp()))
     assert _rows(alts_db, "SELECT address, username FROM chain_accounts") == [("addr-1", "alice")]
     assert _rows(prices_db, "SELECT day_unix, day, price FROM prices_xmg") == [
         (int(NOW.timestamp()), "2026-12-29", 0.00025)

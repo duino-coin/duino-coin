@@ -171,6 +171,15 @@ async def test_check_uses_custom_scope_and_policy() -> None:
     assert "rl:promo:emails" in redis.buckets
 
 
+def test_ipv6_limits_are_grouped_by_64() -> None:
+    from duco_server.gateway.ratelimit import limit_ip_identity
+
+    assert limit_ip_identity("2001:db8:1:2::1") == "2001:db8:1:2::/64"
+    assert limit_ip_identity("2001:db8:1:2:ffff::9") == "2001:db8:1:2::/64"
+    assert limit_ip_identity("2001:db8:1:3::1") == "2001:db8:1:3::/64"
+    assert limit_ip_identity("127.0.0.1") == "127.0.0.1"
+
+
 async def test_connection_limiter_acquire_release() -> None:
     redis = FakeRateLimitRedis()
     limiter = ConnectionLimiter(

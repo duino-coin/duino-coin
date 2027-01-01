@@ -51,7 +51,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_HOST: Final = "0.0.0.0"  # noqa: S104 - protocol listener is configured/reached through Caddy
 DEFAULT_PORT: Final = 2806
 DEFAULT_IDLE_TIMEOUT_SECONDS: Final = 60.0
-DEFAULT_COMMAND_TIMEOUT_SECONDS: Final = 10.0
+DEFAULT_COMMAND_TIMEOUT_SECONDS: Final = 30.0
 COMMAND_LINE_GRACE_SECONDS: Final = 0.05
 CONNECTION_RENEW_SECONDS: Final = 30.0
 PROXY_HEADER_TIMEOUT_SECONDS: Final = 5.0
@@ -446,7 +446,7 @@ class GatewayServer:
         if isinstance(command, TransactionsCommand):
             return _DispatchResult(response=await self._history.handle_transactions(command))
         if isinstance(command, PoolLoginCommand):
-            login_result = await self._pools.handle_login(command)
+            login_result = await self._pools.handle_login(command, ip_addr=ip_addr)
             return _DispatchResult(
                 response=login_result.response,
                 new_pool_identifier=login_result.identifier,
@@ -455,6 +455,7 @@ class GatewayServer:
             logout_response = await self._pools.handle_logout(
                 command,
                 pool_identifier=pool_identifier,
+                ip_addr=ip_addr,
             )
             return _DispatchResult(
                 response=logout_response,
@@ -465,6 +466,7 @@ class GatewayServer:
                 response=await self._pools.handle_sync(
                     command,
                     pool_identifier=pool_identifier,
+                    ip_addr=ip_addr,
                 )
             )
         if isinstance(command, PoolLoginAddCommand):

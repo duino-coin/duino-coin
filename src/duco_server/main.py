@@ -99,11 +99,16 @@ class GatewayApplication:
                 repository=miner_sessions,
                 redis=redis,
             )
+            sessions = SessionStore(redis)
+            rate_limiter = RateLimiter(redis)
+            connection_limiter = ConnectionLimiter(redis)
+            balance_cache = BalanceCache(redis)
             settlement = PoolSettlementService(
                 pools=pool_repository,
                 transactions=transactions,
                 registry=miner_registry,
                 client=http_client,
+                balances=balance_cache,
             )
             if settings.health_port is not None:
                 pool_http = PoolSyncHttpHandler(
@@ -112,6 +117,7 @@ class GatewayApplication:
                     users=users,
                     curve_file=Path(settings.pool_curve_file),
                     metrics=metrics,
+                    rate_limiter=rate_limiter,
                 )
                 health_server = HealthServer(
                     host=settings.health_host,
@@ -119,11 +125,8 @@ class GatewayApplication:
                     ready_check=create_ready_check(database, redis, metrics),
                     metrics=metrics,
                     extra_handler=pool_http,
+                    metrics_token=settings.metrics_token,
                 )
-            sessions = SessionStore(redis)
-            rate_limiter = RateLimiter(redis)
-            connection_limiter = ConnectionLimiter(redis)
-            balance_cache = BalanceCache(redis)
             auth = AuthHandler(
                 users=users,
                 sessions=sessions,
@@ -144,6 +147,7 @@ class GatewayApplication:
                 sessions=sessions,
                 transactions=transactions,
                 balances=balance_cache,
+                rate_limiter=rate_limiter,
             )
             history = HistoryHandler(
                 users=users,

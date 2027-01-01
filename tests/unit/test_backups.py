@@ -114,6 +114,40 @@ def test_backup_builds_tool_specific_argument_vectors() -> None:
     )
 
 
+def test_pg_dump_builds_command_and_verifies_latest_dump(tmp_path: Path) -> None:
+    import asyncio
+
+    dump_dir = tmp_path / "backups"
+    dump_dir.mkdir()
+    (dump_dir / "duco-20261229-120000.dump").write_bytes(b"dump")
+    runner = FakeRunner(
+        result=CommandResult(returncode=0, stdout="Table public.users", stderr="\n")
+    )
+    worker = BackupWorker(
+        tool=BackupTool.PGDUMP,
+        runner=runner,
+        database_url="postgresql://duco:secret@db/duco",
+        backup_dir=dump_dir,
+        clock=lambda: TUESDAY,
+    )
+    command = worker.build_command(BackupKind.FULL)
+    assert command[:3] == (
+        "pg_dump",
+        "--format=custom",
+        f"--file={dump_dir / 'duco-20261229-120000.dump'}",
+    )
+    assert "postgresql://duco:secret@db/duco" not in worker._redacted_command(command)
+
+    outcome = asyncio.run(worker.verify_restore())
+    assert outcome is not None
+    assert outcome.succeeded is True
+    assert runner.commands[-1] == (
+        "pg_restore",
+        "--list",
+        str(dump_dir / "duco-20261229-120000.dump"),
+    )
+
+
 def test_walg_requires_pgdata_before_running() -> None:
     worker = _worker(FakeRunner(), tool=BackupTool.WALG)
 

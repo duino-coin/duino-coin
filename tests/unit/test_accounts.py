@@ -55,12 +55,14 @@ def test_normalize_email_rejects_invalid_addresses(email: str) -> None:
 
 
 def test_validate_new_password_checks_length_and_encoding() -> None:
-    assert validate_new_password("short") == "short"
+    assert validate_new_password("longenough") == "longenough"
     assert validate_new_password("a" * 1024) == "a" * 1024
     assert validate_new_password("a" * 80) == "a" * 80
 
     with pytest.raises(InvalidPasswordError, match="empty"):
         validate_new_password("")
+    with pytest.raises(InvalidPasswordError, match="at least 8"):
+        validate_new_password("short")
     with pytest.raises(InvalidPasswordError, match="1024-byte"):
         validate_new_password("a" * 1025)
     with pytest.raises(InvalidPasswordError, match="UTF-8"):

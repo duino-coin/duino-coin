@@ -2,19 +2,29 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import logging
 import math
 import re
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
+from duco_server.domain.pools import verify_pool_secret
 from duco_server.gateway.health import HttpRequest, HttpResponse
 from duco_server.infra.metrics import Metrics
 from duco_server.infra.pool_settlement import PoolSettlementService
 from duco_server.infra.repos.pools import PoolsRepository
 from duco_server.infra.repos.users import UserRepository
+
+if TYPE_CHECKING:
+    from duco_server.gateway.ratelimit import RateLimiter
+
+POOL_HTTP_RATE_CAPACITY: Final = 120
+POOL_HTTP_RATE_REFILL_PER_SECOND: Final = 2.0
+_NONCE_RE: Final = re.compile(r"^[A-Za-z0-9_.-]{8,128}$")
 
 logger = logging.getLogger(__name__)
 
@@ -32,12 +42,14 @@ class PoolSyncHttpHandler:
         users: UserRepository,
         curve_file: Path | None = None,
         metrics: Metrics | None = None,
+        rate_limiter: RateLimiter | None = None,
     ) -> None:
         self._pools = pools
         self._settlement = settlement
         self._users = users
         self._curve_file = curve_file
         self._metrics = metrics
+        self._rate_limiter = rate_limiter
 
     async def __call__(self, request: HttpRequest) -> HttpResponse | None:
         if request.path == "/poolsyncdata/curve.json":
@@ -93,6 +105,29 @@ class PoolSyncHttpHandler:
                 False,
                 "Invalid name or pool ID or the name does not match the identifier",
             )
+        if self._rate_limiter is not None:
+            from duco_server.gateway.ratelimit import RateLimitPolicy
+
+            limited = await self._rate_limiter.check(
+                "pool_http",
+                pool_id,
+                policy=RateLimitPolicy(
+                    capacity=POOL_HTTP_RATE_CAPACITY,
+                    refill_per_second=POOL_HTTP_RATE_REFILL_PER_SECOND,
+                ),
+            )
+            if not limited.allowed:
+                return _json(429, False, "Too many requests")
+        pool_secret = ""
+        auth_lookup = getattr(self._pools, "get_pool_auth", None)
+        if callable(auth_lookup):
+            auth = await auth_lookup(pool_id)
+            if auth is None:
+                return _json(200, False, "Invalid pool credentials")
+            if auth.secret_hash is not None:
+                pool_secret = request.headers.get("x-pool-secret", "").strip()
+                if not pool_secret or not verify_pool_secret(pool_secret, auth.secret_hash):
+                    return _json(200, False, "Invalid pool credentials")
         try:
             port = int(query.get("port", "0"))
             block_increase = int(query.get("blockIncrease", "0"))
@@ -114,18 +149,6 @@ class PoolSyncHttpHandler:
 
         # The host is fixed at registration; query parameters cannot change it.
         host = target.host
-        if not await self._pools.login_pool(identifier=pool_id, host=host, port=port):
-            return _json(200, False, "Invalid name or pool ID")
-        if not await self._pools.record_sync(
-            identifier=pool_id,
-            cpu=cpu,
-            ram=ram,
-            connections=connections,
-            block_increase=block_increase,
-        ):
-            return _json(200, False, "Sync error: pool not found")
-        if self._metrics is not None:
-            self._metrics.record_pool_sync(target.name)
 
         if request.method == "POST":
             try:
@@ -158,6 +181,26 @@ class PoolSyncHttpHandler:
                 if isinstance(exc, ValueError) and str(exc) == "missing rewards file":
                     return _json(200, False, "Invalid data: missing rewards file")
                 return _json(200, False, "Invalid data")
+            if pool_secret:
+                nonce = request.headers.get("x-pool-nonce", "").strip()
+                signature = request.headers.get("x-pool-signature", "").strip()
+                if (
+                    not batch_id
+                    or not _NONCE_RE.fullmatch(nonce)
+                    or not re.fullmatch(r"[0-9a-fA-F]{64}", signature)
+                ):
+                    return _json(200, False, "Invalid settlement signature")
+                message = f"{pool_id}\n{batch_id}\n{nonce}\n".encode() + rewards_bytes
+                expected = hmac.new(
+                    pool_secret.encode("utf-8"),
+                    message,
+                    hashlib.sha256,
+                ).hexdigest()
+                if not hmac.compare_digest(expected, signature.lower()):
+                    return _json(200, False, "Invalid settlement signature")
+                consume_nonce = getattr(self._pools, "consume_settlement_nonce", None)
+                if callable(consume_nonce) and not await consume_nonce(pool_id, nonce):
+                    return _json(200, False, "Settlement nonce already used")
             try:
                 outcome = await self._settlement.settle_uploaded(
                     pool_id,
@@ -168,6 +211,10 @@ class PoolSyncHttpHandler:
             except Exception:
                 logger.exception("pool settlement upload failed for %s", target.name)
                 return _json(200, False, "Sync error: settlement failed")
+            if not await self._record_sync(
+                pool_id, host, port, cpu, ram, connections, block_increase
+            ):
+                return _json(200, False, "Sync error: pool not found")
             return HttpResponse(
                 status=200,
                 body=json.dumps(
@@ -181,7 +228,34 @@ class PoolSyncHttpHandler:
                 ).encode("utf-8"),
                 content_type="application/json; charset=utf-8",
             )
+        if not await self._record_sync(pool_id, host, port, cpu, ram, connections, block_increase):
+            return _json(200, False, "Invalid name or pool ID")
         return _json(200, True, "SyncOK")
+
+    async def _record_sync(
+        self,
+        pool_id: str,
+        host: str,
+        port: int,
+        cpu: float,
+        ram: float,
+        connections: int,
+        block_increase: int,
+    ) -> bool:
+        if not await self._pools.login_pool(identifier=pool_id, host=host, port=port):
+            return False
+        if not await self._pools.record_sync(
+            identifier=pool_id,
+            cpu=cpu,
+            ram=ram,
+            connections=connections,
+            block_increase=block_increase,
+        ):
+            return False
+        if self._metrics is not None:
+            target = await self._pools.get_settlement_target(pool_id)
+            self._metrics.record_pool_sync(target.name if target is not None else "unknown")
+        return True
 
 
 def _reject_json_constant(value: str) -> object:

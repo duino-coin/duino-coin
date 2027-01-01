@@ -255,19 +255,36 @@ sending real user passwords. The worker stores exporter read-models in the
 `worker_data:/data` volume (`EXPORTER_OUTPUT_DIR`, `EXPORTER_PUBLIC_DIR`); exported
 legacy user rows intentionally omit password hashes and miner PINs.
 
-Pool settlement changes:
+Pool secrets and settlement changes:
 
+- Existing pools keep working with identifier authentication. Rotate a pool to a
+  per-pool secret with `python -m duco_server.workers.admin pool-secret <identifier>`
+  (the secret is printed once; only a salted hash is stored). Migrated pools send
+  `secret` in `PoolLogin`, and `/pool_sync/` requests send `X-Pool-Secret`.
+- Migrated `POST /pool_sync/` uploads must also send `batch_id` plus `X-Pool-Nonce`
+  and `X-Pool-Signature` = HMAC-SHA256(pool secret, `identifier\nbatch_id\nnonce\n` +
+  rewards bytes); each nonce is accepted once.
 - Legacy `{"username": amount}` reward uploads require an explicit `batch_id`
   (multipart field or query parameter); use the batch schema for automatic IDs.
 - Malformed reward entries are skipped and reported instead of rejecting the batch.
-- Reward amounts are capped per entry and per batch; disable pools stop accepting
+- Reward amounts are capped per entry and per batch; disabled pools stop accepting
   login, sync and settlement.
 - `PoolLogin` no longer changes a pool's registered host/port; `PoolLogout` only works
   on the connection that logged in as that pool.
+- `SEND`, pool login/sync/logout/management and `/pool_sync/` are rate-limited; IPv6
+  addresses share per-/64 buckets; new/changed passwords require at least 8 bytes.
+- `/metrics` is disabled unless `METRICS_TOKEN` is set; send
+  `Authorization: Bearer <token>` to read it.
+
+Backups: `BACKUP_TOOL=pg_dump` runs `pg_dump --format=custom` into `BACKUP_DIR`
+(Compose mounts `backup_data:/backups` and installs `postgresql-client`); restore
+verification runs `pg_restore --list` on the newest dump. `pgbackrest` and `wal-g`
+remain supported when configured with their normal repository settings.
 
 Legacy ETL refuses to import into a non-empty `users` table unless `--overwrite` is
 passed; use `--overwrite` only for an intentional re-import, then compare the reported
-balance total.
+balance total. Exported SQLite read-models redact password hashes, miner PINs, gift-card
+keys, transaction IPs and alt-account IPs, and files are written with mode 0600.
 
 ## REST API contract test
 

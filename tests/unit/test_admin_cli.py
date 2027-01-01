@@ -51,10 +51,16 @@ class FakePools:
 
     summaries: tuple[PoolSummary, ...] = ()
     list_calls: int = 0
+    secret_updates: list[tuple[str, str]] = field(default_factory=list)
+    secret_update_result: bool = True
 
     async def list_pools(self) -> tuple[PoolSummary, ...]:
         self.list_calls += 1
         return self.summaries
+
+    async def set_pool_secret_hash(self, identifier: str, secret_hash: str) -> bool:
+        self.secret_updates.append((identifier, secret_hash))
+        return self.secret_update_result
 
 
 async def _execute(
@@ -206,6 +212,23 @@ async def test_pools_outputs_empty_and_registered_tables() -> None:
         "pool-1\tPool One\tpool.example\t2811\tTrue\t7\tFalse\tFalse",
         "pool-2\tPool Two\t127.0.0.1\t\tFalse\t0\tTrue\tTrue",
     ]
+
+
+async def test_pool_secret_prints_generated_secret_once_and_stores_hash() -> None:
+    pools = FakePools()
+    exit_code, output, _, _ = await _execute(["pool-secret", "pool-1"], pools=pools)
+
+    assert exit_code == 0
+    assert len(output) == 1
+    assert "shown once" in output[0]
+    assert len(pools.secret_updates) == 1
+    identifier, stored_hash = pools.secret_updates[0]
+    assert identifier == "pool-1"
+    assert stored_hash.startswith("sha256$")
+    printed_secret = output[0].rsplit(" ", 1)[-1]
+    from duco_server.domain.pools import verify_pool_secret
+
+    assert verify_pool_secret(printed_secret, stored_hash) is True
 
 
 async def test_unsupported_command_returns_usage_error() -> None:

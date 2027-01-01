@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import shutil
 import tempfile
 from collections.abc import Callable, Sequence
@@ -23,10 +24,11 @@ DEFAULT_BACKUP_TIMEOUT_SECONDS: Final = 60 * 60.0
 
 
 class BackupTool(StrEnum):
-    """Supported PostgreSQL PITR backup tools."""
+    """Supported PostgreSQL backup tools."""
 
     PGBACKREST = "pgbackrest"
     WALG = "wal-g"
+    PGDUMP = "pg_dump"
 
 
 class BackupKind(StrEnum):
@@ -129,6 +131,8 @@ class BackupWorker:
     binary: str | None = None
     interval_seconds: float = DEFAULT_BACKUP_INTERVAL_SECONDS
     clock: Callable[[], datetime] = lambda: datetime.now(UTC)
+    database_url: str | None = None
+    backup_dir: Path = Path("/backups")
 
     def __post_init__(self) -> None:
         _validate_single_line(self.stanza, "stanza")
@@ -154,6 +158,17 @@ class BackupWorker:
                 f"--type={kind.value}",
                 "backup",
             )
+        if self.tool is BackupTool.PGDUMP:
+            if not self.database_url:
+                raise ValueError("database_url is required for pg_dump backups")
+            timestamp = self.clock().astimezone(UTC).strftime("%Y%m%d-%H%M%S")
+            target = self.backup_dir / f"duco-{timestamp}.dump"
+            return (
+                self.binary or "pg_dump",
+                "--format=custom",
+                f"--file={target}",
+                self.database_url,
+            )
         if self.pgdata is None:
             raise ValueError("pgdata is required for wal-g backups")
         return (binary, "backup-push", self.pgdata)
@@ -170,7 +185,16 @@ class BackupWorker:
                 f"--pg1-path={target_dir}",
                 "restore",
             )
+        if self.tool is BackupTool.PGDUMP:
+            return (self.binary or "pg_restore", "--list", str(target_dir))
         return (binary, "backup-fetch", str(target_dir), "LATEST")
+
+    def _redacted_command(self, command: tuple[str, ...]) -> str:
+        if self.tool is BackupTool.PGDUMP and self.database_url:
+            return " ".join(
+                "postgresql://***" if part == self.database_url else part for part in command
+            )
+        return " ".join(command)
 
     async def verify_restore(
         self,
@@ -178,6 +202,8 @@ class BackupWorker:
         target_dir: Path | None = None,
     ) -> RestoreCheckOutcome | None:
         """Restore the latest backup to a scratch dir and verify PG_VERSION exists."""
+        if self.tool is BackupTool.PGDUMP:
+            return await self._verify_pg_dump()
         cleanup = target_dir is None
         if target_dir is None:
             target = Path(tempfile.mkdtemp(prefix="duco-restore-check-"))
@@ -210,12 +236,43 @@ class BackupWorker:
             pg_version_found=pg_version_found,
         )
         if outcome.succeeded:
-            logger.info("restore verification succeeded: %s", " ".join(command))
+            logger.info("restore verification succeeded: %s", self._redacted_command(command))
         else:
             logger.error(
                 "restore verification failed (exit=%d, pg_version=%s): %s",
                 result.returncode,
                 pg_version_found,
+                result.stderr.strip(),
+            )
+        return outcome
+
+    async def _verify_pg_dump(self) -> RestoreCheckOutcome | None:
+        files = sorted(self.backup_dir.glob("*.dump")) if self.backup_dir.is_dir() else []
+        if not files:
+            logger.error("pg_dump restore verification failed: no dump files found")
+            return None
+        latest = files[-1]
+        command = (self.binary or "pg_restore", "--list", str(latest))
+        try:
+            result = await self.runner.run(command)
+        except Exception:
+            logger.exception("pg_dump restore verification failed")
+            return None
+        pg_version_found = result.returncode == 0 and bool(result.stdout.strip())
+        outcome = RestoreCheckOutcome(
+            command=command,
+            target_dir=self.backup_dir,
+            returncode=result.returncode,
+            stdout=result.stdout,
+            stderr=result.stderr,
+            pg_version_found=pg_version_found,
+        )
+        if outcome.succeeded:
+            logger.info("restore verification succeeded: %s", " ".join(command))
+        else:
+            logger.error(
+                "restore verification failed (exit=%d): %s",
+                result.returncode,
                 result.stderr.strip(),
             )
         return outcome
@@ -237,12 +294,12 @@ class BackupWorker:
             stderr=result.stderr,
         )
         if outcome.succeeded:
-            logger.info("backup succeeded: %s", " ".join(command))
+            logger.info("backup succeeded: %s", self._redacted_command(command))
         else:
             logger.error(
                 "backup failed with exit code %d: %s: %s",
                 result.returncode,
-                " ".join(command),
+                self._redacted_command(command),
                 result.stderr.strip(),
             )
         return outcome
@@ -303,7 +360,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--tool",
-        choices=("pgbackrest", "wal-g"),
+        choices=("pgbackrest", "wal-g", "pg_dump"),
         default=None,
         help="backup tool (overrides BACKUP_TOOL)",
     )
@@ -336,6 +393,8 @@ async def run_backup_worker(args: argparse.Namespace) -> int:
         pgdata=args.pgdata if args.pgdata is not None else settings.backup_pgdata,
         binary=args.binary if args.binary is not None else settings.backup_binary,
         interval_seconds=args.interval,
+        database_url=os.environ.get("DATABASE_URL"),
+        backup_dir=Path(settings.backup_dir),
     )
     if args.restore_check:
         restore_outcome = await worker.verify_restore(

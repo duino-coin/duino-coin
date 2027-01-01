@@ -69,6 +69,7 @@ services:
     environment:
       HEALTH_HOST: 0.0.0.0
       HEALTH_PORT: 8080
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
       TRUSTED_PROXY_CIDRS: 172.30.0.10/32
     command: ["python", "-m", "duco_server.main"]
     expose:
@@ -97,6 +98,8 @@ services:
       EXPORTER_OUTPUT_DIR: /data/config
       EXPORTER_PUBLIC_DIR: /data/public
       EXPORTER_JAILED_FILE: /data/config/jailed.txt
+      BACKUP_TOOL: pg_dump
+      BACKUP_DIR: /backups
     command: ["arq", "duco_server.workers.tasks.WorkerSettings"]
     depends_on:
       migrate:
@@ -107,6 +110,7 @@ services:
         condition: service_healthy
     volumes:
       - worker_data:/data
+      - backup_data:/backups
     networks:
       - duco_net
 
@@ -144,3 +148,4 @@ volumes:
   caddy_data:
   caddy_config:
   worker_data:
+  backup_data:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
@@ -112,6 +113,7 @@ class AdminService:
         moderation: ModerationFiles | None = None,
         metrics: AdminMetricsRepository | None = None,
         firewall: Firewall | None = None,
+        balances: Any | None = None,
     ) -> None:
         self._users = users
         self._pools = pools
@@ -119,6 +121,7 @@ class AdminService:
         self._moderation = moderation or ModerationFiles()
         self._metrics = metrics
         self._firewall = firewall
+        self._balances = balances
 
     async def list_firewall_bans(self) -> tuple[FirewallBan, ...]:
         """Return csf permanent and temporary bans when configured."""
@@ -262,6 +265,9 @@ class AdminService:
         if not callable(setter):
             raise RuntimeError("user repository does not support balance changes")
         result: bool = await setter(validated, balance, actor=actor)
+        if result and self._balances is not None:
+            with contextlib.suppress(Exception):
+                await self._balances.invalidate(validated)
         return result
 
     async def logout_pool(self, identifier: str) -> bool:

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Final
 from urllib.parse import parse_qs, urlsplit
 
+from pydantic import SecretStr
 from redis.asyncio import Redis as AsyncRedis
 
 from duco_server.infra.db import Database
@@ -21,13 +23,16 @@ MAX_REQUEST_LINE_BYTES: Final = 8192
 MAX_HEADER_BYTES: Final = 16384
 MAX_REQUEST_BODY_BYTES: Final = 8 * 1024 * 1024
 REQUEST_TIMEOUT_SECONDS: Final = 5.0
+EXTRA_HANDLER_TIMEOUT_SECONDS: Final = 20.0
 
 _STATUS_REASONS: Final = {
     200: "OK",
     400: "Bad Request",
+    401: "Unauthorized",
     404: "Not Found",
     405: "Method Not Allowed",
     413: "Payload Too Large",
+    429: "Too Many Requests",
     500: "Internal Server Error",
     503: "Service Unavailable",
 }
@@ -67,6 +72,7 @@ class HealthServer:
         ready_check: Callable[[], Awaitable[bool]],
         metrics: Metrics | None = None,
         extra_handler: ExtraHttpHandler | None = None,
+        metrics_token: SecretStr | None = None,
     ) -> None:
         if (
             not host
@@ -81,6 +87,7 @@ class HealthServer:
         self._ready_check = ready_check
         self._metrics = metrics
         self._extra_handler = extra_handler
+        self._metrics_token = metrics_token
         self._server: asyncio.AbstractServer | None = None
 
     @property
@@ -187,14 +194,17 @@ class HealthServer:
                     return _response(400, "bad request\n")
         if self._extra_handler is not None:
             try:
-                extra_response = await self._extra_handler(
-                    HttpRequest(
-                        method=method,
-                        path=path,
-                        query=query,
-                        headers=headers,
-                        body=body,
-                    )
+                extra_response = await asyncio.wait_for(
+                    self._extra_handler(
+                        HttpRequest(
+                            method=method,
+                            path=path,
+                            query=query,
+                            headers=headers,
+                            body=body,
+                        )
+                    ),
+                    timeout=EXTRA_HANDLER_TIMEOUT_SECONDS,
                 )
             except Exception:
                 logger.exception("http api handler failed")
@@ -227,6 +237,12 @@ class HealthServer:
                 return _response(200, "ok\n", head_only=method == "HEAD")
             return _response(503, "not ready\n", head_only=method == "HEAD")
         if path == "/metrics" and self._metrics is not None:
+            if self._metrics_token is None:
+                return _response(404, "not found\n", head_only=method == "HEAD")
+            supplied = headers.get("authorization", "")
+            expected = f"Bearer {self._metrics_token.get_secret_value()}"
+            if not hmac.compare_digest(supplied, expected):
+                return _response(401, "unauthorized\n", head_only=method == "HEAD")
             body, content_type = self._metrics.render()
             return _raw_response(
                 200,

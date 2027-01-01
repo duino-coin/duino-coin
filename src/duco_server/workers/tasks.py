@@ -221,15 +221,18 @@ async def run_promo_task(ctx: dict[Any, Any]) -> PromoRunResult:
 
 
 async def run_backup_task(ctx: dict[Any, Any]) -> BackupOutcome | None:
-    """Run the scheduled pgBackRest/WAL-G PITR backup and fail loudly on errors."""
+    """Run the scheduled database backup and fail loudly on errors."""
     del ctx
     settings = get_backup_settings()
+    admin_settings = get_admin_settings()
     worker = BackupWorker(
         tool=BackupTool(settings.backup_tool),
         runner=SubprocessBackupRunner(),
         stanza=settings.backup_stanza,
         pgdata=settings.backup_pgdata,
         binary=settings.backup_binary,
+        database_url=admin_settings.database_url,
+        backup_dir=Path(settings.backup_dir),
     )
     outcome = await worker.run_once()
     if outcome is None or not getattr(outcome, "succeeded", True):
@@ -243,12 +246,15 @@ async def run_backup_restore_check_task(
     """Restore the latest backup to a scratch dir and verify PG_VERSION."""
     del ctx
     settings = get_backup_settings()
+    admin_settings = get_admin_settings()
     worker = BackupWorker(
         tool=BackupTool(settings.backup_tool),
         runner=SubprocessBackupRunner(),
         stanza=settings.backup_stanza,
         pgdata=settings.backup_pgdata,
         binary=settings.backup_binary,
+        database_url=admin_settings.database_url,
+        backup_dir=Path(settings.backup_dir),
     )
     return await worker.verify_restore()
 

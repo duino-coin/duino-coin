@@ -111,12 +111,13 @@ async def test_add_pool_inserts_parameterized_row(
     assert pool.acquire_count == 1
     query, args = connection.calls[0]
     assert query == (
-        "INSERT INTO pools (identifier, name, host, ip, port, hidden, status) "
-        "VALUES ($1, $2, $3, $4, $5, $6, 'False') "
+        "INSERT INTO pools "
+        "(identifier, name, host, ip, port, hidden, status, secret_hash) "
+        "VALUES ($1, $2, $3, $4, $5, $6, 'False', $7) "
         "ON CONFLICT (identifier) DO NOTHING "
         "RETURNING identifier"
     )
-    assert args == ("pool-1", "Pool One", host, expected_ip, 2811, True)
+    assert args == ("pool-1", "Pool One", host, expected_ip, 2811, True, None)
 
 
 async def test_add_pool_reports_duplicate_identifier() -> None:

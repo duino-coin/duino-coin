@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import re
+import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
@@ -45,8 +46,36 @@ class InvalidRewardBatchError(ValueError):
 
 
 POOL_SIGNATURE_PATTERN: Final = r"^[0-9a-fA-F]{64}$"
+POOL_SECRET_PATTERN: Final = r"^[A-Za-z0-9_.~-]{16,256}$"  # noqa: S105
 MAX_REWARD_AMOUNT: Final = Decimal("1000")
 MAX_REWARD_BATCH_TOTAL: Final = Decimal("100000")
+
+
+def generate_pool_secret() -> str:
+    """Create a high-entropy pool secret to hand to a pool once."""
+    return secrets.token_urlsafe(32)
+
+
+def hash_pool_secret(secret: str) -> str:
+    """Hash a pool secret with a random per-secret salt for storage."""
+    if not re.fullmatch(POOL_SECRET_PATTERN, secret):
+        raise ValueError("invalid pool secret")
+    salt = secrets.token_bytes(16)
+    digest = hashlib.sha256(salt + secret.encode("utf-8")).hexdigest()
+    return f"sha256${salt.hex()}${digest}"
+
+
+def verify_pool_secret(secret: str, stored_hash: str) -> bool:
+    """Verify a supplied pool secret against its stored salted hash."""
+    try:
+        scheme, salt_hex, expected = stored_hash.split("$", 2)
+        if scheme != "sha256":
+            return False
+        salt = bytes.fromhex(salt_hex)
+    except (ValueError, AttributeError):
+        return False
+    supplied = hashlib.sha256(salt + secret.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(supplied, expected)
 
 
 def canonical_pool_payload(payload: Mapping[str, object]) -> bytes:

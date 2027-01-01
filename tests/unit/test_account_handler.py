@@ -159,7 +159,7 @@ async def test_register_creates_user_with_normalized_email_and_argon2_hash() -> 
     result = await handler.handle_register(
         RegisterCommand(
             username="alice",
-            password="secret",
+            password="secret123",
             email="Alice@Example.COM",
         ),
         ip_addr="127.0.0.1",
@@ -177,7 +177,7 @@ async def test_register_creates_user_with_normalized_email_and_argon2_hash() -> 
     assert username == "alice"
     assert email == "alice@example.com"
     assert password_hash.startswith("$argon2id$")
-    assert verify_password("secret", password_hash) is True
+    assert verify_password("secret123", password_hash) is True
 
 
 async def test_register_rate_limit_short_circuits_validation_and_insert() -> None:
@@ -214,7 +214,7 @@ async def test_register_rate_limit_short_circuits_validation_and_insert() -> Non
             REGISTER_INVALID_CREDENTIAL_RESPONSE,
         ),
         (
-            RegisterCommand(username="alice", password="secret", email="not-an-email"),
+            RegisterCommand(username="alice", password="secret123", email="not-an-email"),
             RegisterStatus.INVALID_EMAIL,
             REGISTER_INVALID_EMAIL_RESPONSE,
         ),
@@ -257,7 +257,7 @@ async def test_register_maps_duplicate_conflicts(
     handler, _, _, _ = _handler(users=users)
 
     result = await handler.handle_register(
-        RegisterCommand(username="alice", password="secret", email="alice@example.com"),
+        RegisterCommand(username="alice", password="secret123", email="alice@example.com"),
         ip_addr="127.0.0.1",
     )
 

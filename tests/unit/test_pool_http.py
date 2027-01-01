@@ -214,6 +214,82 @@ async def test_pool_sync_http_accepts_duco_pools_rs_multipart_upload() -> None:
     assert workers_payload == workers
 
 
+async def test_migrated_pool_http_requires_secret_signed_rewards_and_unused_nonce() -> None:
+    import hashlib
+    import hmac
+
+    from duco_server.domain.pools import hash_pool_secret
+    from duco_server.infra.repos.pools import PoolAuthRecord
+
+    secret = "migrated-pool-secret-1234"
+    used_nonces: set[str] = set()
+
+    @dataclass
+    class MigratedPools(FakePools):
+        async def get_pool_auth(self, identifier: str) -> PoolAuthRecord | None:
+            if identifier != "rsnode":
+                return None
+            return PoolAuthRecord(secret_hash=hash_pool_secret(secret))
+
+        async def consume_settlement_nonce(self, pool_identifier: str, nonce: str) -> bool:
+            del pool_identifier
+            if nonce in used_nonces:
+                return False
+            used_nonces.add(nonce)
+            return True
+
+    pool_repo = MigratedPools(
+        target=PoolSettlementTarget(identifier="rsnode", name="rs-node-1", host="127.0.0.1")
+    )
+    settlement = FakeSettlement()
+    handler = PoolSyncHttpHandler(
+        pools=pool_repo,  # type: ignore[arg-type]
+        settlement=settlement,  # type: ignore[arg-type]
+        users=FakeUsers(),  # type: ignore[arg-type]
+    )
+    rewards = json.dumps(
+        {
+            "batch_id": "batch-1",
+            "entries": [{"id": "e1", "username": "alice", "amount": "1"}],
+        }
+    ).encode()
+    content_type, body = _multipart_body(rewards, b"{}")
+    request = _sync_request(
+        body=body,
+        content_type=content_type,
+        query={"batch_id": "batch-1"},
+    )
+    unsigned = await handler(request)
+    assert unsigned is not None
+    assert json.loads(unsigned.body)["success"] is False
+    assert settlement.calls == []
+
+    nonce = "nonce-12345678"
+    message = f"rsnode\nbatch-1\n{nonce}\n".encode() + rewards
+    signature = hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+    signed = HttpRequest(
+        method="POST",
+        path="/pool_sync/",
+        query={**request.query, "host": "127.0.0.1"},
+        headers={
+            "content-type": content_type,
+            "x-pool-secret": secret,
+            "x-pool-nonce": nonce,
+            "x-pool-signature": signature,
+        },
+        body=body,
+    )
+    ok = await handler(signed)
+    assert ok is not None
+    assert json.loads(ok.body)["success"] is True
+    assert len(settlement.calls) == 1
+
+    replay = await handler(signed)
+    assert replay is not None
+    assert json.loads(replay.body)["success"] is False
+    assert len(settlement.calls) == 1
+
+
 async def test_pool_sync_http_get_records_telemetry_without_settlement() -> None:
     handler, pools, settlement = _handler()
 

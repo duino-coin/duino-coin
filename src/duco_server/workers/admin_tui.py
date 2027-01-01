@@ -1181,12 +1181,15 @@ async def run_admin_tui(
     try:
         redis = create_redis_client(settings.redis_url)
         try:
+            from duco_server.gateway.balance_cache import BalanceCache
+
             service = AdminService(
                 users=UserRepository(database),
                 pools=PoolsRepository(database),
                 sessions=SessionStore(redis),
                 metrics=AdminMetricsRepository(database),
                 firewall=Firewall.from_environment(),
+                balances=BalanceCache(redis),
             )
             app = AdminTuiApp(
                 service,

@@ -510,6 +510,50 @@ async def test_pool_login_remove_reports_unknown_identifier() -> None:
     assert response == POOL_IDENTIFIER_NOT_FOUND_RESPONSE
 
 
+async def test_migrated_pool_login_requires_its_secret() -> None:
+    from duco_server.domain.pools import hash_pool_secret
+    from duco_server.infra.repos.pools import PoolAuthRecord
+
+    secret = "migrated-pool-secret-1234"
+
+    class MigratedPools(FakePools):
+        async def get_pool_auth(self, identifier: str) -> PoolAuthRecord | None:
+            if identifier != "pool-1":
+                return None
+            return PoolAuthRecord(secret_hash=hash_pool_secret(secret))
+
+    pools = MigratedPools()
+    handler, _ = _handler(pools=pools)
+    missing = _login_command()
+    result = await handler.handle_login(missing)
+    assert result.response == POOL_AUTH_FAILED_RESPONSE
+
+    wrong = PoolLoginCommand(
+        payload=PoolLoginPayload(
+            host="127.0.0.1",
+            port=2811,
+            identifier="pool-1",
+            name="Pool One",
+            version=4.0,
+            secret="wrong-secret-123456",
+        )
+    )
+    assert (await handler.handle_login(wrong)).response == POOL_AUTH_FAILED_RESPONSE
+
+    correct = PoolLoginCommand(
+        payload=PoolLoginPayload(
+            host="127.0.0.1",
+            port=2811,
+            identifier="pool-1",
+            name="Pool One",
+            version=4.0,
+            secret=secret,
+        )
+    )
+    accepted = await handler.handle_login(correct)
+    assert accepted == PoolLoginResult(response=POOL_LOGIN_OK_RESPONSE, identifier="pool-1")
+
+
 async def test_pool_management_is_rate_limited_per_ip() -> None:
     from duco_server.gateway.ratelimit import RateLimitResult
 

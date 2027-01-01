@@ -186,6 +186,10 @@ async def test_wrong_password_on_legacy_hash_does_not_update_or_create_session()
     assert users.records["alice"].password_hash == legacy_hash
 
 
+async def test_unknown_user_and_wrong_password_share_response() -> None:
+    assert LOGIN_UNKNOWN_USER_RESPONSE == LOGIN_INVALID_RESPONSE
+
+
 async def test_unknown_user_does_not_update_or_create_session() -> None:
     users = FakeUsers()
     handler, sessions, _ = _handler(users=users)

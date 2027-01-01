@@ -164,6 +164,34 @@ async def test_settles_rewards_and_workers_from_legacy_endpoints() -> None:
     ]
 
 
+async def test_settlement_invalidates_credited_balance_cache() -> None:
+    class Balances:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def invalidate(self, username: str) -> None:
+            self.calls.append(username)
+
+    balances = Balances()
+    async with httpx.AsyncClient(
+        transport=_transport(rewards=REWARDS_PAYLOAD), timeout=1.0
+    ) as client:
+        service = PoolSettlementService(
+            pools=FakePools(  # type: ignore[arg-type]
+                target=PoolSettlementTarget(
+                    identifier="pool-1", name="Pool One", host="pool.example"
+                )
+            ),
+            transactions=FakeTransactions(result=RewardCreditResult(credited=2, skipped=0)),  # type: ignore[arg-type]
+            registry=FakeRegistry(),  # type: ignore[arg-type]
+            client=client,
+            balances=balances,  # type: ignore[arg-type]
+        )
+        await service.settle("pool-1")
+
+    assert sorted(balances.calls) == ["alice", "bob"]
+
+
 async def test_settle_uploaded_handles_legacy_reward_map_and_short_workers() -> None:
     transactions = FakeTransactions(result=RewardCreditResult(credited=1, skipped=0))
     registry = FakeRegistry()

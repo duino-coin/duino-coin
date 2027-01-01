@@ -20,7 +20,7 @@ ENV PATH="/app/.venv/bin:$PATH" \
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends pgbackrest \
+    && apt-get install -y --no-install-recommends pgbackrest postgresql-client \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system duco \
     && useradd --system --gid duco --home-dir /app --shell /usr/sbin/nologin duco \
