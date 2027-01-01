@@ -85,7 +85,11 @@ def _batch() -> PoolRewardBatch:
 async def test_credit_pool_rewards_inserts_transaction_then_updates_balance() -> None:
     repository, connection, pool = _repository([101, "alice", 102, "bob"])
 
-    result = await repository.credit_pool_rewards(pool_id="pool-1", batch=_batch())
+    result = await repository.credit_pool_rewards(
+        pool_id="pool-1",
+        pool_name="Pool One",
+        batch=_batch(),
+    )
 
     assert (result.credited, result.skipped) == (2, 0)
     assert pool.connection is connection
@@ -99,7 +103,7 @@ async def test_credit_pool_rewards_inserts_transaction_then_updates_balance() ->
     assert insert_args == (
         "alice",
         Decimal("1.5"),
-        "pool reward pool-1 batch batch-1",
+        "pool reward Pool One batch batch-1",
         "pool-1:batch-1:e1",
     )
     update_query, update_args = connection.calls[1]
@@ -113,7 +117,11 @@ async def test_credit_pool_rewards_inserts_transaction_then_updates_balance() ->
 async def test_credit_pool_rewards_skips_duplicate_or_missing_user_entries() -> None:
     repository, connection, _ = _repository([None, 102, "bob"])
 
-    result = await repository.credit_pool_rewards(pool_id="pool-1", batch=_batch())
+    result = await repository.credit_pool_rewards(
+        pool_id="pool-1",
+        pool_name="Pool One",
+        batch=_batch(),
+    )
 
     assert (result.credited, result.skipped) == (1, 1)
     assert len(connection.calls) == 3
@@ -126,4 +134,8 @@ async def test_credit_pool_rewards_raises_if_user_disappears_after_insert() -> N
     repository, _, _ = _repository([101, None])
 
     with pytest.raises(RuntimeError, match="disappeared"):
-        await repository.credit_pool_rewards(pool_id="pool-1", batch=_batch())
+        await repository.credit_pool_rewards(
+            pool_id="pool-1",
+            pool_name="Pool One",
+            batch=_batch(),
+        )

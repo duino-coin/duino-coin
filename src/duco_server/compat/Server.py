@@ -352,14 +352,24 @@ def protocol_ban(username: str, reason: str = "None") -> None:
     """Ban an account through PostgreSQL using the legacy hook name."""
 
     async def action(database: Database) -> bool:
+        from duco_server.config import get_admin_settings
+        from duco_server.gateway.sessions import SessionStore
+        from duco_server.infra.redis import create_redis_client
         from duco_server.infra.repos.users import UserRepository
 
-        return await UserRepository(database).set_ban(
+        updated = await UserRepository(database).set_ban(
             username,
             banned=True,
             reason=reason if reason and reason != "None" else "Legacy ban",
             actor="legacy-protocol",
         )
+        if updated:
+            redis = create_redis_client(get_admin_settings().redis_url)
+            try:
+                await SessionStore(redis).revoke_user_sessions(username)
+            finally:
+                await redis.aclose()
+        return updated
 
     try:
         if not _run_coroutine(lambda: _with_database(action)):

@@ -96,20 +96,35 @@ class PoolsRepository:
             return PoolRegistrationOutcome.ALREADY_EXISTS
         return PoolRegistrationOutcome.CREATED
 
-    async def login_pool(self, *, identifier: str, host: str, port: int) -> bool:
-        """Mark an existing pool as online and refresh its connection details."""
+    async def login_pool(
+        self,
+        *,
+        identifier: str,
+        host: str | None = None,
+        port: int | None = None,
+    ) -> bool:
+        """Mark an enabled pool online; stored host/port set at registration are kept."""
+        del host, port
         async with self._database.acquire() as connection:
             updated = await connection.fetchval(
                 "UPDATE pools "
-                "SET host = $2, ip = $3, port = $4, status = 'True', connections = 0 "
-                "WHERE identifier = $1 "
+                "SET status = 'True', connections = 0 "
+                "WHERE identifier = $1 AND NOT disabled "
                 "RETURNING identifier",
                 identifier,
-                host,
-                _parse_ip_address(host),
-                port,
             )
         return updated is not None
+
+    async def get_pool_name(self, identifier: str) -> str | None:
+        """Return the public pool name for an enabled pool, or None when unavailable."""
+        async with self._database.acquire() as connection:
+            row = await connection.fetchrow(
+                "SELECT name FROM pools WHERE identifier = $1 AND NOT disabled",
+                identifier,
+            )
+        if row is None or row["name"] is None:
+            return None
+        return str(row["name"])
 
     async def record_sync(
         self,
@@ -125,7 +140,7 @@ class PoolsRepository:
             updated = await connection.fetchval(
                 "UPDATE pools "
                 "SET cpu = $2, ram = $3, connections = $4, lastsync = now() "
-                "WHERE identifier = $1 "
+                "WHERE identifier = $1 AND NOT disabled "
                 "RETURNING identifier",
                 identifier,
                 cpu,
@@ -163,8 +178,8 @@ class PoolsRepository:
         """Return the pool host/name for settlement fetches, or None when unavailable."""
         async with self._database.acquire() as connection:
             rows = await connection.fetch(
-                "SELECT identifier, name, COALESCE(host, ip::text) AS host "
-                "FROM pools WHERE identifier = $1",
+                "SELECT identifier, name, COALESCE(host, host(ip)) AS host "
+                "FROM pools WHERE identifier = $1 AND NOT disabled",
                 identifier,
             )
         if not rows or rows[0]["host"] is None:
@@ -180,7 +195,7 @@ class PoolsRepository:
         """Return all pools in legacy `PoolList` column format."""
         async with self._database.acquire() as connection:
             rows = await connection.fetch(
-                "SELECT identifier, name, COALESCE(host, ip::text) AS ip, port, "
+                "SELECT identifier, name, COALESCE(host, host(ip)) AS ip, port, "
                 "status, hidden, cpu, ram, connections, icon, lastsync, region, "
                 "type, disabled, url "
                 "FROM pools "
@@ -211,7 +226,7 @@ class PoolsRepository:
         """Return all registered pools ordered by identifier."""
         async with self._database.acquire() as connection:
             rows = await connection.fetch(
-                "SELECT identifier, name, host, ip::text AS ip, port, status, "
+                "SELECT identifier, name, host, host(ip) AS ip, port, status, "
                 "hidden, cpu, ram, connections, lastsync, disabled "
                 "FROM pools "
                 "ORDER BY identifier"

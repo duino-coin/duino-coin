@@ -226,6 +226,9 @@ class AccountHandler:
                 expected_password_hash=record.password_hash,
             )
             if updated:
+                revoke_others = getattr(self._sessions, "revoke_other_sessions", None)
+                if callable(revoke_others) and session_token:
+                    await revoke_others(session.username, session_token)
                 return ChangePasswordResult(
                     status=ChangePasswordStatus.OK,
                     response=CHGP_OK_RESPONSE,

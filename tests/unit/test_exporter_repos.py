@@ -129,8 +129,8 @@ async def test_transactions_list_for_export_maps_legacy_columns() -> None:
     assert row.memo == "rent"
     assert row.ip_addr == "127.0.0.1"
     query, args = connection.fetch_calls[0]
-    assert "FROM transactions ORDER BY id" in query
-    assert args == ()
+    assert "FROM transactions WHERE id > $1 ORDER BY id" in query
+    assert args == (0,)
 
 
 async def test_blocks_list_for_export_maps_found_blocks() -> None:
@@ -298,5 +298,5 @@ async def test_pools_list_for_export_maps_legacy_columns() -> None:
     assert row.disabled is False
     assert row.url == "https://pool.example"
     query, args = connection.fetch_calls[0]
-    assert "COALESCE(host, ip::text) AS ip" in query
+    assert "COALESCE(host, host(ip)) AS ip" in query
     assert args == ()

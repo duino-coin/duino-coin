@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -52,7 +50,7 @@ class _RewardBatchPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     batch_id: str
-    entries: list[_RewardEntryPayload]
+    entries: list[object]
 
 
 class _WorkerPayload(BaseModel):
@@ -112,19 +110,30 @@ def parse_reward_batch(
     except ValidationError as exc:
         raise PoolSettlementError("invalid rewards payload") from exc
     entries: list[PoolRewardEntry] = []
+    seen_entry_ids: set[str] = set()
+    skipped = 0
     for item in model.entries:
         try:
-            entries.append(
-                PoolRewardEntry(
-                    entry_id=item.entry_id,
-                    username=item.username,
-                    amount=item.amount,
-                )
+            entry_payload = _RewardEntryPayload.model_validate(item)
+            entry = PoolRewardEntry(
+                entry_id=entry_payload.entry_id,
+                username=entry_payload.username,
+                amount=entry_payload.amount,
             )
-        except InvalidRewardBatchError as exc:
-            raise PoolSettlementError(f"invalid reward entry: {exc}") from exc
+        except (ValidationError, InvalidRewardBatchError):
+            skipped += 1
+            continue
+        if entry.entry_id in seen_entry_ids:
+            skipped += 1
+            continue
+        seen_entry_ids.add(entry.entry_id)
+        entries.append(entry)
     try:
-        return PoolRewardBatch(batch_id=model.batch_id, entries=tuple(entries))
+        return PoolRewardBatch(
+            batch_id=model.batch_id,
+            entries=tuple(entries),
+            skipped=skipped,
+        )
     except InvalidRewardBatchError as exc:
         raise PoolSettlementError(f"invalid reward batch: {exc}") from exc
 
@@ -134,27 +143,26 @@ def _parse_legacy_rewards(
     *,
     batch_id: str | None,
 ) -> PoolRewardBatch:
-    canonical = json.dumps(
-        raw,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        default=str,
-    ).encode("utf-8")
-    resolved_batch = batch_id or hashlib.sha256(canonical).hexdigest()[:32]
+    if batch_id is None:
+        raise PoolSettlementError("legacy rewards payload requires an explicit batch_id")
+    resolved_batch = batch_id
     entries: list[PoolRewardEntry] = []
+    skipped = 0
     for username_key, amount_value in raw.items():
         username = str(username_key)
         if isinstance(amount_value, bool) or not isinstance(
             amount_value, (int, float, str, Decimal)
         ):
-            raise PoolSettlementError("invalid legacy reward amount")
+            skipped += 1
+            continue
         try:
             amount = Decimal(str(amount_value))
-        except InvalidOperation as exc:
-            raise PoolSettlementError("invalid legacy reward amount") from exc
+        except InvalidOperation:
+            skipped += 1
+            continue
         if not amount.is_finite():
-            raise PoolSettlementError("invalid legacy reward amount")
+            skipped += 1
+            continue
         if amount <= 0:
             continue
         try:
@@ -165,10 +173,14 @@ def _parse_legacy_rewards(
                     amount=amount,
                 )
             )
-        except InvalidRewardBatchError as exc:
-            raise PoolSettlementError(f"invalid reward entry: {exc}") from exc
+        except InvalidRewardBatchError:
+            skipped += 1
     try:
-        return PoolRewardBatch(batch_id=resolved_batch, entries=tuple(entries))
+        return PoolRewardBatch(
+            batch_id=resolved_batch,
+            entries=tuple(entries),
+            skipped=skipped,
+        )
     except InvalidRewardBatchError as exc:
         raise PoolSettlementError(f"invalid reward batch: {exc}") from exc
 
@@ -270,9 +282,17 @@ def _parse_legacy_worker(item: dict[object, object]) -> MinerHeartbeat:
 
 
 def _target_base_url(target: PoolSettlementTarget) -> str:
-    if target.host.startswith(("http://", "https://")):
-        return target.host.rstrip("/")
-    return f"http://{target.host}"
+    host = target.host.strip()
+    scheme = "http"
+    if host.startswith(("http://", "https://")):
+        scheme, _, host = host.partition("://")
+    if (
+        not host
+        or any(char in host for char in "/?#@\\ ")
+        or any(ord(char) < 32 or ord(char) == 127 for char in host)
+    ):
+        raise PoolSettlementError("invalid pool host")
+    return f"{scheme}://{host}"
 
 
 class PoolSettlementService:
@@ -301,7 +321,7 @@ class PoolSettlementService:
             raise PoolSettlementError("invalid pool identifier") from exc
         target = await self._pools.get_settlement_target(validated_pool)
         if target is None:
-            logger.warning("pool %s has no settlement target", validated_pool)
+            logger.warning("pool has no settlement target")
             return None
         base_url = _target_base_url(target)
         encoded_name = quote(target.name, safe="")
@@ -337,9 +357,11 @@ class PoolSettlementService:
             validated_pool = validate_pool_identifier(pool_id)
         except InvalidPoolIdentifierError as exc:
             raise PoolSettlementError("invalid pool identifier") from exc
+        pool_name = await self._get_pool_name(validated_pool)
         batch = parse_reward_batch(rewards_payload, batch_id=batch_id)
         credit: RewardCreditResult = await self._transactions.credit_pool_rewards(
             pool_id=validated_pool,
+            pool_name=pool_name,
             batch=batch,
         )
         workers_settled = 0
@@ -359,7 +381,7 @@ class PoolSettlementService:
                 )
         logger.info(
             "pool %s batch %s settled: credited=%d skipped=%d workers=%d",
-            validated_pool,
+            pool_name,
             batch.batch_id,
             credit.credited,
             credit.skipped,
@@ -368,10 +390,22 @@ class PoolSettlementService:
         return PoolSettlementResult(
             batch_id=batch.batch_id,
             credited=credit.credited,
-            skipped=credit.skipped,
+            skipped=credit.skipped + batch.skipped,
             workers_settled=workers_settled,
             workers_skipped=workers_skipped,
         )
+
+    async def _get_pool_name(self, validated_pool: str) -> str:
+        getter = getattr(self._pools, "get_pool_name", None)
+        if callable(getter):
+            name = await getter(validated_pool)
+            if name:
+                return str(name)
+            raise PoolSettlementError("pool not found or disabled")
+        target = await self._pools.get_settlement_target(validated_pool)
+        if target is None:
+            raise PoolSettlementError("pool not found or disabled")
+        return target.name
 
     async def _fetch_json(self, url: str) -> object:
         try:

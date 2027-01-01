@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -76,6 +77,8 @@ class PoolSyncHttpHandler:
         )
 
     async def _pool_sync(self, request: HttpRequest) -> HttpResponse:
+        if request.method not in ("GET", "POST"):
+            return _json(405, False, "Method not allowed")
         query = request.query
         pool_id = query.get("identifier", "").strip()
         name = query.get("name", "").strip()
@@ -91,7 +94,6 @@ class PoolSyncHttpHandler:
                 "Invalid name or pool ID or the name does not match the identifier",
             )
         try:
-            host = query.get("host") or target.host
             port = int(query.get("port", "0"))
             block_increase = int(query.get("blockIncrease", "0"))
             cpu = float(query.get("cpu", "0"))
@@ -99,9 +101,19 @@ class PoolSyncHttpHandler:
             connections = int(query.get("connections", "0"))
         except ValueError:
             return _json(200, False, "Invalid data")
-        if not 1 <= port <= 65535 or block_increase < 0 or cpu < 0 or ram < 0 or connections < 0:
+        if (
+            not 1 <= port <= 65535
+            or not 0 <= block_increase <= 1_000_000
+            or not math.isfinite(cpu)
+            or not math.isfinite(ram)
+            or cpu < 0
+            or ram < 0
+            or connections < 0
+        ):
             return _json(200, False, "Invalid data")
 
+        # The host is fixed at registration; query parameters cannot change it.
+        host = target.host
         if not await self._pools.login_pool(identifier=pool_id, host=host, port=port):
             return _json(200, False, "Invalid name or pool ID")
         if not await self._pools.record_sync(
@@ -113,7 +125,7 @@ class PoolSyncHttpHandler:
         ):
             return _json(200, False, "Sync error: pool not found")
         if self._metrics is not None:
-            self._metrics.record_pool_sync(pool_id)
+            self._metrics.record_pool_sync(target.name)
 
         if request.method == "POST":
             try:
@@ -125,22 +137,37 @@ class PoolSyncHttpHandler:
                 workers_bytes = files.get("workers")
                 if rewards_bytes is None:
                     raise ValueError("missing rewards file")
-                rewards_payload: object = json.loads(rewards_bytes.decode("utf-8"))
+                rewards_payload: object = json.loads(
+                    rewards_bytes.decode("utf-8"),
+                    parse_constant=_reject_json_constant,
+                )
                 workers_payload: object | None = None
                 if workers_bytes is not None:
-                    workers_payload = json.loads(workers_bytes.decode("utf-8"))
+                    workers_payload = json.loads(
+                        workers_bytes.decode("utf-8"),
+                        parse_constant=_reject_json_constant,
+                    )
+                batch_id_bytes = files.get("batch_id")
+                batch_id = (
+                    batch_id_bytes.decode("utf-8").strip()
+                    if batch_id_bytes is not None
+                    else (query.get("batch_id") or query.get("batchId") or None)
+                )
             except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-                logger.warning("invalid pool sync upload for %s: %s", pool_id, exc)
-                return _json(200, False, f"Invalid data: {exc}")
+                logger.warning("invalid pool sync upload for %s: %s", target.name, exc)
+                if isinstance(exc, ValueError) and str(exc) == "missing rewards file":
+                    return _json(200, False, "Invalid data: missing rewards file")
+                return _json(200, False, "Invalid data")
             try:
                 outcome = await self._settlement.settle_uploaded(
                     pool_id,
                     rewards_payload=rewards_payload,
                     workers_payload=workers_payload,
+                    batch_id=batch_id,
                 )
-            except Exception as exc:
-                logger.exception("pool settlement upload failed for %s", pool_id)
-                return _json(200, False, f"Sync error: {exc}")
+            except Exception:
+                logger.exception("pool settlement upload failed for %s", target.name)
+                return _json(200, False, "Sync error: settlement failed")
             return HttpResponse(
                 status=200,
                 body=json.dumps(
@@ -155,6 +182,10 @@ class PoolSyncHttpHandler:
                 content_type="application/json; charset=utf-8",
             )
         return _json(200, True, "SyncOK")
+
+
+def _reject_json_constant(value: str) -> object:
+    raise ValueError(f"invalid JSON constant: {value}")
 
 
 def _json(status: int, success: bool, message: str) -> HttpResponse:

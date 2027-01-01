@@ -31,6 +31,7 @@ SEND_SELF_TRANSFER_RESPONSE: Final = "NO,You're sending funds to yourself"
 SEND_SENDER_NOT_FOUND_RESPONSE: Final = "NO,Sender doesn't exist"
 SEND_RECIPIENT_NOT_FOUND_RESPONSE: Final = "NO,Recipient doesn't exist"
 SEND_INSUFFICIENT_FUNDS_RESPONSE: Final = "NO,Incorrect amount"
+SEND_BANNED_RESPONSE: Final = "NO,This account is banned"
 SEND_SUCCESS_PREFIX: Final = "OK,Successfully transferred funds"
 
 
@@ -46,6 +47,7 @@ class SendStatus(StrEnum):
     SENDER_NOT_FOUND = "sender_not_found"
     RECIPIENT_NOT_FOUND = "recipient_not_found"
     INSUFFICIENT_FUNDS = "insufficient_funds"
+    BANNED = "banned"
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +145,11 @@ class SendHandler:
             return SendResult(
                 status=SendStatus.INSUFFICIENT_FUNDS,
                 response=SEND_INSUFFICIENT_FUNDS_RESPONSE,
+            )
+        if outcome.status is TransferOutcomeStatus.BANNED:
+            return SendResult(
+                status=SendStatus.BANNED,
+                response=SEND_BANNED_RESPONSE,
             )
 
         tx_hash = outcome.tx_hash

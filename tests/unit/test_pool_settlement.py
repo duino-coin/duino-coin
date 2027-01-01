@@ -30,6 +30,11 @@ class FakePools:
         self.calls.append(identifier)
         return self.target
 
+    async def get_pool_name(self, identifier: str) -> str | None:
+        if self.target is None or self.target.identifier != identifier:
+            return "Pool One"
+        return self.target.name
+
 
 @dataclass
 class FakeTransactions:
@@ -42,8 +47,10 @@ class FakeTransactions:
         self,
         *,
         pool_id: str,
+        pool_name: str,
         batch: PoolRewardBatch,
     ) -> RewardCreditResult:
+        del pool_name
         self.calls.append((pool_id, batch))
         return self.result
 
@@ -173,6 +180,7 @@ async def test_settle_uploaded_handles_legacy_reward_map_and_short_workers() -> 
         result = await service.settle_uploaded(
             "pool-1",
             rewards_payload={"alice": 1.5},
+            batch_id="legacy-batch-1",
             workers_payload={
                 "0000000000000001": {
                     "u": "alice",
@@ -256,7 +264,7 @@ async def test_http_scheme_host_is_not_doubled() -> None:
     target = PoolSettlementTarget(
         identifier="pool-1",
         name="Pool One",
-        host="https://pool.example/",
+        host="https://pool.example",
     )
     await _settle(
         _transport(rewards=REWARDS_PAYLOAD, workers={}, seen_urls=seen_urls),
@@ -269,21 +277,27 @@ async def test_http_scheme_host_is_not_doubled() -> None:
     ]
 
 
-def test_parse_reward_batch_rejects_invalid_entries() -> None:
+def test_parse_reward_batch_rejects_invalid_batches_and_skips_bad_entries() -> None:
     batch = parse_reward_batch(REWARDS_PAYLOAD)
     assert batch.batch_id == "batch-1"
     assert len(batch.entries) == 2
+    assert batch.skipped == 0
 
-    bad_payloads: list[object] = [
-        {"batch_id": "b1", "entries": [{"id": "e1", "username": "bad name", "amount": "1"}]},
-        {"batch_id": "b1", "entries": [{"id": "e1", "username": "alice", "amount": "-1"}]},
+    mixed = parse_reward_batch(
         {
             "batch_id": "b1",
             "entries": [
-                {"id": "e1", "username": "alice", "amount": "1"},
-                {"id": "e1", "username": "bob", "amount": "2"},
+                {"id": "e1", "username": "bad name", "amount": "1"},
+                {"id": "e2", "username": "alice", "amount": "-1"},
+                {"id": "e3", "username": "bob", "amount": "2"},
+                {"id": "e3", "username": "carol", "amount": "3"},
             ],
-        },
+        }
+    )
+    assert [entry.username for entry in mixed.entries] == ["bob"]
+    assert mixed.skipped == 3
+
+    bad_payloads: list[object] = [
         {"batch_id": "bad batch", "entries": []},
         {"batch_id": "b1", "entries": [], "extra": True},
     ]

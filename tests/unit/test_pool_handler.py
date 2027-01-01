@@ -18,7 +18,9 @@ from duco_server.gateway.handlers.pool_sync import (
     POOL_LOGIN_OK_RESPONSE,
     POOL_LOGOUT_OK_RESPONSE,
     POOL_MANAGEMENT_DISABLED_RESPONSE,
+    POOL_RATE_LIMITED_RESPONSE,
     POOL_REMOVE_OK_RESPONSE,
+    POOL_SETTLEMENT_FAILED_RESPONSE,
     POOL_SYNC_NO_POOL_RESPONSE,
     POOL_SYNC_OK_RESPONSE,
     PoolHandler,
@@ -106,6 +108,9 @@ class FakePools:
     async def remove_pool(self, identifier: str) -> bool:
         self.remove_calls.append(identifier)
         return self.remove_result
+
+    async def get_pool_name(self, identifier: str) -> str | None:
+        return "Pool One" if identifier == "pool-1" else None
 
 
 @dataclass
@@ -295,9 +300,9 @@ async def test_pool_sync_logs_settlement_failure_but_returns_sync_ok(
         pool_identifier="pool-1",
     )
 
-    assert response == POOL_SYNC_OK_RESPONSE
+    assert response == POOL_SETTLEMENT_FAILED_RESPONSE
     assert settlement.settle_calls == ["pool-1"]
-    assert errors == ["pool settlement failed for pool-1"]
+    assert errors == ["pool settlement failed for Pool One"]
 
 
 def _sign_payload(model: Any, secret: str) -> dict[str, Any]:
@@ -395,14 +400,26 @@ async def test_pool_logout_marks_pool_offline() -> None:
     handler, pools = _handler()
     pools.logout_result = True
 
-    response = await handler.handle_logout(PoolLogoutCommand(identifier="pool-1"))
+    response = await handler.handle_logout(
+        PoolLogoutCommand(identifier="pool-1"),
+        pool_identifier="pool-1",
+    )
 
     assert response == POOL_LOGOUT_OK_RESPONSE
     assert pools.logout_calls == ["pool-1"]
 
     pools.logout_result = False
-    response = await handler.handle_logout(PoolLogoutCommand(identifier="missing"))
+    response = await handler.handle_logout(
+        PoolLogoutCommand(identifier="missing"),
+        pool_identifier="missing",
+    )
     assert response == POOL_IDENTIFIER_NOT_FOUND_RESPONSE
+
+    unauthenticated = await handler.handle_logout(
+        PoolLogoutCommand(identifier="pool-1"),
+        pool_identifier=None,
+    )
+    assert unauthenticated != POOL_LOGOUT_OK_RESPONSE
 
 
 async def test_pool_login_add_is_disabled_without_configured_secret() -> None:
@@ -491,3 +508,37 @@ async def test_pool_login_remove_reports_unknown_identifier() -> None:
     response = await handler.handle_remove(command)
 
     assert response == POOL_IDENTIFIER_NOT_FOUND_RESPONSE
+
+
+async def test_pool_management_is_rate_limited_per_ip() -> None:
+    from duco_server.gateway.ratelimit import RateLimitResult
+
+    class DeniedLimiter:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        async def check_ip(self, ip_addr: str, *, cost: int = 1) -> RateLimitResult:
+            del cost
+            self.calls.append(ip_addr)
+            return RateLimitResult(False, 0, 30)
+
+        async def check_user(self, username: str, *, cost: int = 1) -> RateLimitResult:
+            del username, cost
+            return RateLimitResult(True, 1, 0)
+
+    limiter = DeniedLimiter()
+    pools = FakePools()
+    handler = PoolHandler(
+        pools=pools,  # type: ignore[arg-type]
+        pool_password=SecretStr(POOL_SECRET),
+        rate_limiter=limiter,  # type: ignore[arg-type]
+    )
+
+    response = await handler.handle_add(
+        _add_command(),
+        ip_addr="203.0.113.9",
+    )
+
+    assert response == POOL_RATE_LIMITED_RESPONSE
+    assert limiter.calls == ["203.0.113.9"]
+    assert pools.add_calls == []

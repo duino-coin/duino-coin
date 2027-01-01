@@ -19,14 +19,18 @@ ENV PATH="/app/.venv/bin:$PATH" \
 
 WORKDIR /app
 
-RUN groupadd --system duco \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pgbackrest \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system duco \
     && useradd --system --gid duco --home-dir /app --shell /usr/sbin/nologin duco \
     && mkdir -p /app/config /data \
     && chown -R duco:duco /app /data
 
 COPY --from=builder --chown=duco:duco /app/.venv /app/.venv
 COPY --from=builder --chown=duco:duco /app/src /app/src
-COPY --chown=duco:duco pyproject.toml README.md ./
+COPY --chown=duco:duco pyproject.toml README.md alembic.ini ./
+COPY --chown=duco:duco migrations ./migrations
 
 USER duco
 

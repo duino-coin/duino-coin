@@ -253,12 +253,14 @@ class LegacyEtl:
         legacy_dir: Path,
         *,
         batch_size: int = DEFAULT_BATCH_SIZE,
+        overwrite: bool = False,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("ETL batch size must be positive")
         self._database = database
         self._legacy_dir = legacy_dir
         self._batch_size = batch_size
+        self._overwrite = overwrite
         self.report = EtlReport()
         self._valid_usernames: set[str] = set()
 
@@ -335,15 +337,38 @@ class LegacyEtl:
         relative = "config/crypto_database.db"
         if not self._exists(relative):
             raise FileNotFoundError(relative)
-        query = (
+        insert_head = (
             "INSERT INTO users "
             "(username, password_hash, email, balance, created_at, rig_verified, "
             "rig_verified_at, rig_verified_by, last_seen, stake, warnings, ban_reason, "
             "ban, max_miners, reg_country, trustscore, miner_password, version) "
             "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,0) "
-            "ON CONFLICT DO NOTHING"
         )
+        if self._overwrite:
+            query = (
+                insert_head + "ON CONFLICT (username) DO UPDATE SET "
+                "password_hash = EXCLUDED.password_hash, email = EXCLUDED.email, "
+                "balance = EXCLUDED.balance, created_at = EXCLUDED.created_at, "
+                "rig_verified = EXCLUDED.rig_verified, "
+                "rig_verified_at = EXCLUDED.rig_verified_at, "
+                "rig_verified_by = EXCLUDED.rig_verified_by, "
+                "last_seen = EXCLUDED.last_seen, stake = EXCLUDED.stake, "
+                "warnings = EXCLUDED.warnings, ban_reason = EXCLUDED.ban_reason, "
+                "ban = EXCLUDED.ban, max_miners = EXCLUDED.max_miners, "
+                "reg_country = EXCLUDED.reg_country, trustscore = EXCLUDED.trustscore, "
+                "miner_password = EXCLUDED.miner_password, "
+                "version = users.version + 1"
+            )
+        else:
+            query = insert_head + "ON CONFLICT (username) DO NOTHING"
+        async with self._database.transaction() as check_connection:
+            existing = int(await check_connection.fetchval("SELECT COUNT(*) FROM users") or 0)
+        if existing > 0 and not self._overwrite:
+            raise RuntimeError(
+                "target users table is not empty; rerun with --overwrite to update existing rows"
+            )
         seen_emails: set[str] = set()
+        expected_balance = Decimal(0)
         connection = _open_sqlite(self._legacy_dir / relative)
         try:
             rows: list[tuple[Any, ...] | None] = []
@@ -352,6 +377,7 @@ class LegacyEtl:
                 transformed = self._transform_user(row, report, seen_emails)
                 if transformed is not None:
                     self._valid_usernames.add(str(transformed[0]))
+                    expected_balance += transformed[3]
                 rows.append(transformed)
                 if len(rows) >= self._batch_size:
                     async for count in self._write_table(report, query, rows):
@@ -362,6 +388,20 @@ class LegacyEtl:
                     yield count
         finally:
             connection.close()
+        if self._overwrite:
+            async with self._database.transaction() as check_connection:
+                actual_balance = Decimal(
+                    str(
+                        await check_connection.fetchval(
+                            "SELECT COALESCE(SUM(balance), 0) FROM users"
+                        )
+                    )
+                )
+            if actual_balance != expected_balance:
+                raise RuntimeError(
+                    "users balance mismatch after import: "
+                    f"expected {expected_balance}, got {actual_balance}"
+                )
 
     def _transform_user(
         self,
@@ -1151,6 +1191,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_BATCH_SIZE,
         help="rows per executemany batch",
     )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="update existing users instead of refusing to import into a non-empty database",
+    )
     return parser
 
 
@@ -1173,6 +1218,7 @@ async def run_etl_worker(args: argparse.Namespace) -> int:
             database,
             args.legacy_dir,
             batch_size=args.batch_size,
+            overwrite=bool(getattr(args, "overwrite", False)),
         )
         tables = (
             [item.strip() for item in args.tables.split(",") if item.strip()]

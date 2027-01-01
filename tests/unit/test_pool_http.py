@@ -308,19 +308,22 @@ async def test_poolsyncdata_curve_and_bans_endpoints(tmp_path: Path) -> None:
 
 
 def test_parse_legacy_rewards_map_and_worker_short_keys() -> None:
-    batch = parse_reward_batch({"alice": 1.5, "bob": 0})
-    assert len(batch.batch_id) == 32
+    with pytest.raises(PoolSettlementError, match="requires an explicit batch_id"):
+        parse_reward_batch({"alice": 1.5, "bob": 0})
+
+    batch = parse_reward_batch({"alice": 1.5, "bob": 0}, batch_id="legacy-1")
+    assert batch.batch_id == "legacy-1"
     assert len(batch.entries) == 1
     assert batch.entries[0].entry_id == "alice"
     assert batch.entries[0].username == "alice"
     assert batch.entries[0].amount == Decimal("1.5")
 
-    with pytest.raises(PoolSettlementError, match="legacy reward"):
-        parse_reward_batch({"alice": "NaN"})
-    with pytest.raises(PoolSettlementError, match="legacy reward"):
-        parse_reward_batch({"alice": True})
-    with pytest.raises(PoolSettlementError, match="invalid reward entry"):
-        parse_reward_batch({"bad name": 1.0})
+    skipped = parse_reward_batch(
+        {"alice": "NaN", "bob": True, "bad name": 1.0, "carol": 2.0},
+        batch_id="legacy-2",
+    )
+    assert [entry.username for entry in skipped.entries] == ["carol"]
+    assert skipped.skipped == 3
 
     parsed = parse_workers_payload(
         {

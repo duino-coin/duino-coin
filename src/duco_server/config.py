@@ -16,6 +16,26 @@ def validate_database_url_password(url: str) -> str:
     return url
 
 
+def parse_cidrs(spec: str) -> tuple[str, ...]:
+    """Parse a comma-separated list of IPv4/IPv6 CIDR blocks."""
+    from ipaddress import ip_network
+
+    networks: list[str] = []
+    seen: set[str] = set()
+    for raw_part in spec.split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        try:
+            normalized = str(ip_network(part, strict=False))
+        except ValueError as exc:
+            raise ValueError(f"invalid CIDR: {part}") from exc
+        if normalized not in seen:
+            seen.add(normalized)
+            networks.append(normalized)
+    return tuple(networks)
+
+
 def parse_ports(spec: str) -> tuple[int, ...]:
     """Parse a comma-separated list of ports and inclusive port ranges."""
     if not spec or not spec.strip():
@@ -71,6 +91,7 @@ class Settings(BaseSettings):
     ports: str = "2806-2815"
     health_host: str = "127.0.0.1"
     health_port: int | None = None
+    trusted_proxy_cidrs: str = ""
     tls_certfile: str | None = None
     tls_keyfile: str | None = None
     tls_client_ca: str | None = None
@@ -114,6 +135,12 @@ class Settings(BaseSettings):
     @classmethod
     def _ports_are_valid(cls, value: str) -> str:
         parse_ports(value)
+        return value
+
+    @field_validator("trusted_proxy_cidrs")
+    @classmethod
+    def _trusted_proxies_are_valid(cls, value: str) -> str:
+        parse_cidrs(value)
         return value
 
     @field_validator("health_host")

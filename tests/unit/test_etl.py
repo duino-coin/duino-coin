@@ -23,6 +23,13 @@ from duco_server.workers.etl import (
 class FakeConnection:
     def __init__(self) -> None:
         self.executemany_calls: list[tuple[str, list[tuple[Any, ...]]]] = []
+        self.existing_users = 0
+
+    async def fetchval(self, query: str, *args: Any) -> Any:
+        del args
+        if "COUNT" in query:
+            return self.existing_users
+        return None
 
     async def executemany(self, query: str, payload: list[tuple[Any, ...]]) -> None:
         self.executemany_calls.append((query, payload))
@@ -329,6 +336,23 @@ def test_sync_legacy_files_copies_and_validates_moderation_files(tmp_path: Path)
     assert (target / "config" / "banned.txt").read_text(encoding="utf-8") == "alice\n"
     assert (target / "config" / "notices" / "ok.json").read_text(encoding="utf-8") == '["x"]'
     assert not (target / "config" / "notices" / "bad.json").exists()
+
+
+async def test_legacy_etl_refuses_non_empty_users_without_overwrite(tmp_path: Path) -> None:
+    legacy_dir = _build_legacy_dir(tmp_path)
+    database = FakeDatabase()
+    database.connection.existing_users = 1
+    etl = LegacyEtl(
+        database,  # type: ignore[arg-type]
+        legacy_dir,
+        batch_size=2,
+    )
+
+    report = await etl.run(["users"])
+
+    assert report.tables["users"].error is not None
+    assert "not empty" in report.tables["users"].error
+    assert database.connection.executemany_calls == []
 
 
 async def test_legacy_etl_imports_all_tables_and_reports_skips(tmp_path: Path) -> None:

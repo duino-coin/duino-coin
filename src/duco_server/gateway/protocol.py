@@ -24,7 +24,8 @@ _EMAIL_RE: Final = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _DIFFICULTY_RE: Final = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _INTEGER_RE: Final = re.compile(r"^[0-9]+$")
 _IDENTIFIER_PATTERN: Final = r"^[A-Za-z0-9_.-]{1,64}$"
-_HOST_PATTERN: Final = r"^\S{1,255}$"
+_HOST_PATTERN: Final = r"^(?:https?://)?[A-Za-z0-9._:-]{1,255}$"
+MAX_BLOCK_INCREASE_PER_SYNC: Final = 1_000_000
 
 _COMMANDS: Final = frozenset(
     {
@@ -110,7 +111,10 @@ class PoolLoginAddPayload(_PoolModel):
 class PoolSyncBlocks(_PoolModel):
     """Block increase reported in a pool sync payload."""
 
-    block_increase: Annotated[int, Field(alias="blockIncrease", ge=0)]
+    block_increase: Annotated[
+        int,
+        Field(alias="blockIncrease", ge=0, le=MAX_BLOCK_INCREASE_PER_SYNC),
+    ]
 
 
 class PoolSyncPayload(_PoolModel):

@@ -206,17 +206,23 @@ def write_minerapi_db(path: Path, rows: Sequence[MinerSnapshot]) -> int:
     return len(rows)
 
 
-def write_transactions_db(path: Path, rows: Sequence[TransactionExportRow]) -> int:
-    """Atomically replace the legacy `Transactions` table."""
+def write_transactions_db(
+    path: Path,
+    rows: Sequence[TransactionExportRow],
+    *,
+    append: bool = False,
+) -> int:
+    """Atomically write the legacy `Transactions` table, optionally appending new rows."""
     with _write_transaction(path) as connection:
-        connection.execute("DROP TABLE IF EXISTS Transactions")
+        if not append:
+            connection.execute("DROP TABLE IF EXISTS Transactions")
         connection.execute(
-            "CREATE TABLE Transactions ("
+            "CREATE TABLE IF NOT EXISTS Transactions ("
             "timestamp TEXT, username TEXT, recipient TEXT, amount REAL, "
             "hash TEXT, memo TEXT, id INTEGER PRIMARY KEY, ip_addr TEXT)"
         )
         connection.executemany(
-            "INSERT INTO Transactions "
+            "INSERT OR REPLACE INTO Transactions "
             "(timestamp, username, recipient, amount, hash, memo, id, ip_addr) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             [
@@ -497,7 +503,8 @@ def _legacy_epoch(value: datetime | None) -> int | None:
 
 
 def write_legacy_users_db(path: Path, rows: Sequence[LegacyUserRow]) -> int:
-    """Materialize legacy `config/crypto_database.db :: Users` for app.py."""
+    """Materialize legacy `config/crypto_database.db :: Users` without credentials."""
+    # Password hashes and legacy miner PINs must not leave PostgreSQL in an SQLite snapshot.
     with _write_transaction(path) as connection:
         connection.execute("DROP TABLE IF EXISTS Users")
         connection.execute(
@@ -515,12 +522,12 @@ def write_legacy_users_db(path: Path, rows: Sequence[LegacyUserRow]) -> int:
             [
                 (
                     row.username,
-                    row.password,
+                    "",
                     row.email,
                     float(row.balance),
                     _legacy_created(row.created_at),
                     _legacy_rig_value(row),
-                    row.miner_password,
+                    None,
                     row.stake,
                     row.warnings,
                     row.trustscore,
@@ -673,6 +680,23 @@ def write_active_users_db(path: Path, rows: Sequence[NetworkStatRow]) -> int:
     return len(rows)
 
 
+def _last_transaction_id(path: Path) -> int:
+    """Return the highest transaction id already present in the SQLite export."""
+    if not path.is_file():
+        return 0
+    try:
+        connection = sqlite3.connect(path, timeout=SQLITE_TIMEOUT_SECONDS)
+        try:
+            row = connection.execute("SELECT MAX(id) FROM Transactions").fetchone()
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return 0
+    if row is None or row[0] is None:
+        return 0
+    return int(row[0])
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(
@@ -769,7 +793,19 @@ class ExporterWorker:
         try:
             now = self.clock()
             miner_rows = await self.miners.list_active(now=now)
-            transaction_rows = await self.transactions.list_for_export()
+            transactions_path = self.output_dir / TRANSACTIONS_FILENAME
+            last_transaction_id = await asyncio.to_thread(
+                _last_transaction_id,
+                transactions_path,
+            )
+            export_after = getattr(self.transactions, "list_for_export_after", None)
+            if callable(export_after):
+                transaction_rows = await export_after(last_transaction_id)
+            else:
+                all_transaction_rows = await self.transactions.list_for_export()
+                transaction_rows = tuple(
+                    row for row in all_transaction_rows if row.id > last_transaction_id
+                )
             pool_rows = await self.pools.list_for_export()
             block_rows = await self.blocks.list_for_export()
             balance_rows = await self.users.list_balances_for_export()
@@ -806,8 +842,9 @@ class ExporterWorker:
             )
             await asyncio.to_thread(
                 write_transactions_db,
-                directory / TRANSACTIONS_FILENAME,
+                transactions_path,
                 transaction_rows,
+                append=last_transaction_id > 0,
             )
             await asyncio.to_thread(
                 write_pools_db,
@@ -856,10 +893,20 @@ class ExporterWorker:
                 public / BALANCES_FILENAME,
                 build_balances_json(balance_rows),
             )
+            tx_json_path = public / TRANSACTIONS_JSON_FILENAME
+            existing_tx_json: dict[str, object] = {}
+            if last_transaction_id > 0 and tx_json_path.is_file():
+                try:
+                    loaded = json.loads(tx_json_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        existing_tx_json = loaded
+                except (OSError, ValueError):
+                    existing_tx_json = {}
+            existing_tx_json.update(build_transactions_json(transaction_rows))
             await asyncio.to_thread(
                 write_json_atomic,
-                public / TRANSACTIONS_JSON_FILENAME,
-                build_transactions_json(transaction_rows),
+                tx_json_path,
+                existing_tx_json,
             )
             await asyncio.to_thread(
                 write_banned_txt,

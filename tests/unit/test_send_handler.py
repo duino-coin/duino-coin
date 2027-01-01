@@ -189,6 +189,11 @@ async def test_send_validates_request_before_hitting_repository(
             SendStatus.INSUFFICIENT_FUNDS,
             SEND_INSUFFICIENT_FUNDS_RESPONSE,
         ),
+        (
+            TransferOutcomeStatus.BANNED,
+            SendStatus.BANNED,
+            "NO,This account is banned",
+        ),
     ],
 )
 async def test_send_maps_repository_failures_without_invalidating_cache(

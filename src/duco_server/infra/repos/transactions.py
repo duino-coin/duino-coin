@@ -22,6 +22,7 @@ class TransferOutcomeStatus(StrEnum):
     SENDER_NOT_FOUND = "sender_not_found"
     RECIPIENT_NOT_FOUND = "recipient_not_found"
     INSUFFICIENT_FUNDS = "insufficient_funds"
+    BANNED = "banned"
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,16 +95,26 @@ class TransactionRepository:
         tx_hash = token_hex(TX_HASH_BYTES)
         async with self._database.transaction() as connection:
             rows = await connection.fetch(
-                "SELECT username, balance FROM users "
+                "SELECT username, balance, ban FROM users "
                 "WHERE username = ANY($1::text[]) "
                 "ORDER BY username FOR UPDATE",
                 usernames,
             )
             balances = {str(row["username"]): Decimal(str(row["balance"])) for row in rows}
+            banned: set[str] = set()
+            for row in rows:
+                try:
+                    ban_value = int(row["ban"])
+                except (KeyError, IndexError):
+                    ban_value = 0
+                if ban_value != 0:
+                    banned.add(str(row["username"]))
             if sender not in balances:
                 return TransferOutcome(status=TransferOutcomeStatus.SENDER_NOT_FOUND)
             if recipient not in balances:
                 return TransferOutcome(status=TransferOutcomeStatus.RECIPIENT_NOT_FOUND)
+            if sender in banned:
+                return TransferOutcome(status=TransferOutcomeStatus.BANNED)
             if balances[sender] < amount:
                 return TransferOutcome(status=TransferOutcomeStatus.INSUFFICIENT_FUNDS)
 
@@ -166,14 +177,17 @@ class TransactionRepository:
         self,
         *,
         pool_id: str,
+        pool_name: str,
         batch: PoolRewardBatch,
     ) -> RewardCreditResult:
         """Atomically credit pool rewards once per `pool_id:batch_id:entry_id` key."""
         credited = 0
         skipped = 0
-        memo = f"pool reward {pool_id} batch {batch.batch_id}"
+        # Public memos must never contain the pool identifier (it is a credential).
+        memo = f"pool reward {pool_name} batch {batch.batch_id}"
+        ordered_entries = sorted(batch.entries, key=lambda item: (item.username, item.entry_id))
         async with self._database.transaction() as connection:
-            for entry in batch.entries:
+            for entry in ordered_entries:
                 key = reward_idempotency_key(pool_id, batch.batch_id, entry.entry_id)
                 inserted = await connection.fetchval(
                     "INSERT INTO transactions "
@@ -205,12 +219,18 @@ class TransactionRepository:
 
     async def list_for_export(self) -> tuple[TransactionExportRow, ...]:
         """Return every transaction in legacy `Transactions` column format."""
+        return await self.list_for_export_after(0)
+
+    async def list_for_export_after(self, after_id: int) -> tuple[TransactionExportRow, ...]:
+        """Return transactions with `id > after_id` in legacy `Transactions` format."""
         async with self._database.acquire() as connection:
             rows = await connection.fetch(
                 "SELECT id, ts, username, delta, recipient, memo, tx_hash, "
-                "ip_addr::text AS ip_addr "
+                "host(ip_addr) AS ip_addr "
                 "FROM transactions "
-                "ORDER BY id"
+                "WHERE id > $1 "
+                "ORDER BY id",
+                after_id,
             )
         return tuple(
             TransactionExportRow(

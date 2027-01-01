@@ -15,7 +15,8 @@ DEFAULT_IP_REFILL_PER_SECOND: Final = 1.0
 DEFAULT_USER_CAPACITY: Final = 30
 DEFAULT_USER_REFILL_PER_SECOND: Final = 0.5
 DEFAULT_MAX_CONNECTIONS_PER_IP: Final = 20
-DEFAULT_CONNECTION_TTL_SECONDS: Final = 24 * 60 * 60
+DEFAULT_CONNECTION_TTL_SECONDS: Final = 120
+DEFAULT_CONNECTION_RENEW_SECONDS: Final = 30.0
 
 _BUCKET_LUA: Final = """
 local key = KEYS[1]
@@ -78,6 +79,15 @@ if current <= 0 then
     return 0
 end
 return current
+"""
+
+_RENEW_CONNECTION_SCRIPT: Final = """
+local key = KEYS[1]
+if redis.call("EXISTS", key) == 1 then
+    redis.call("EXPIRE", key, tonumber(ARGV[1]))
+    return 1
+end
+return 0
 """
 
 
@@ -235,3 +245,15 @@ class ConnectionLimiter:
         )
         if not isinstance(raw_result, int):
             raise RuntimeError("unexpected connection release script response")
+
+    async def renew(self, ip_addr: str) -> bool:
+        """Refresh the expiry of a live connection slot."""
+        raw_result: object = await self._redis.eval(
+            _RENEW_CONNECTION_SCRIPT,
+            1,
+            rate_limit_key("conn", ip_addr),
+            str(self._ttl_seconds),
+        )
+        if not isinstance(raw_result, int):
+            raise RuntimeError("unexpected connection renew script response")
+        return bool(raw_result)

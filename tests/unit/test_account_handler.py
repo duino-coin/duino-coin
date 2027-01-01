@@ -100,11 +100,16 @@ class FakeSessions:
 
     tokens: dict[str, str] = field(default_factory=lambda: {"token-alice": "alice"})
     calls: list[str] = field(default_factory=list)
+    revoked_others: list[tuple[str, str]] = field(default_factory=list)
 
     async def get(self, token: str) -> Session | None:
         self.calls.append(token)
         username = self.tokens.get(token)
         return Session(username=username) if username is not None else None
+
+    async def revoke_other_sessions(self, username: str, keep_token: str) -> int:
+        self.revoked_others.append((username, keep_token))
+        return 1
 
 
 @dataclass
@@ -282,7 +287,7 @@ async def test_change_password_requires_valid_session() -> None:
 async def test_change_password_replaces_verified_hash_with_argon2id() -> None:
     old_hash = _legacy_bcrypt_hash("old-secret")
     users = FakeUsers(records={"alice": UserAuthRecord(password_hash=old_hash, ban=0)})
-    handler, _, _, limiter = _handler(users=users)
+    handler, _, sessions, limiter = _handler(users=users)
     command = ChangePasswordCommand(old_password="old-secret", new_password="new-secret")
 
     result = await handler.handle_change_password(command, session_token="token-alice")
@@ -301,6 +306,7 @@ async def test_change_password_replaces_verified_hash_with_argon2id() -> None:
     assert verify_password("new-secret", new_hash) is True
     assert verify_password("old-secret", new_hash) is False
     assert users.records["alice"].password_hash == new_hash
+    assert sessions.revoked_others == [("alice", "token-alice")]
 
 
 async def test_change_password_rejects_wrong_old_password_without_update() -> None:

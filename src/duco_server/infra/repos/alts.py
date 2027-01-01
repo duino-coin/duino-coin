@@ -53,7 +53,7 @@ class AltsRepository:
         """Aggregate normalized rows back into legacy CSV-usernames rows."""
         async with self._database.acquire() as connection:
             rows = await connection.fetch(
-                "SELECT ip_addr::text AS ip_addr, "
+                "SELECT host(ip_addr) AS ip_addr, "
                 "string_agg(username, ',' ORDER BY position, username) AS usernames, "
                 "MAX(changed_at) AS changed_at "
                 "FROM alt_accounts "
@@ -73,7 +73,7 @@ class AltsRepository:
         """Return all IPs associated with a username."""
         async with self._database.acquire() as connection:
             rows = await connection.fetch(
-                "SELECT ip_addr::text AS ip_addr "
+                "SELECT host(ip_addr) AS ip_addr "
                 "FROM alt_accounts "
                 "WHERE username = $1 "
                 "ORDER BY ip_addr",

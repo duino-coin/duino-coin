@@ -12,7 +12,8 @@ from typing import Final
 from duco_server.domain.accounts import InvalidUsernameError, validate_username
 
 POOL_IDENTIFIER_PATTERN: Final = r"^[A-Za-z0-9_.-]{1,64}$"
-POOL_HOST_PATTERN: Final = r"^\S{1,255}$"
+# Hostnames/IPs with an optional http(s) scheme, but no path, query or userinfo.
+POOL_HOST_PATTERN: Final = r"^(?:https?://)?[A-Za-z0-9._:-]{1,255}$"
 POOL_BATCH_COMPONENT_PATTERN: Final = r"^[A-Za-z0-9_.-]{1,128}$"
 MAX_POOL_NAME_LENGTH: Final = 128
 MIN_POOL_PORT: Final = 1
@@ -44,6 +45,8 @@ class InvalidRewardBatchError(ValueError):
 
 
 POOL_SIGNATURE_PATTERN: Final = r"^[0-9a-fA-F]{64}$"
+MAX_REWARD_AMOUNT: Final = Decimal("1000")
+MAX_REWARD_BATCH_TOTAL: Final = Decimal("100000")
 
 
 def canonical_pool_payload(payload: Mapping[str, object]) -> bytes:
@@ -114,6 +117,8 @@ class PoolRewardEntry:
             raise InvalidRewardBatchError("invalid reward username") from exc
         if not self.amount.is_finite() or self.amount <= 0:
             raise InvalidRewardBatchError("reward amount must be finite and positive")
+        if self.amount > MAX_REWARD_AMOUNT:
+            raise InvalidRewardBatchError("reward amount exceeds the per-entry cap")
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,12 +127,16 @@ class PoolRewardBatch:
 
     batch_id: str
     entries: tuple[PoolRewardEntry, ...]
+    skipped: int = 0
 
     def __post_init__(self) -> None:
         _validate_batch_component(self.batch_id, "batch id")
         entry_ids = [entry.entry_id for entry in self.entries]
         if len(set(entry_ids)) != len(entry_ids):
             raise InvalidRewardBatchError("duplicate reward entry id")
+        total = sum((entry.amount for entry in self.entries), Decimal(0))
+        if total > MAX_REWARD_BATCH_TOTAL:
+            raise InvalidRewardBatchError("reward batch total exceeds the cap")
 
 
 def reward_idempotency_key(pool_id: str, batch_id: str, entry_id: str) -> str:

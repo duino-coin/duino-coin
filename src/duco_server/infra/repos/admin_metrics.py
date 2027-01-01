@@ -161,7 +161,7 @@ class AdminMetricsRepository:
         """Return unexpired miner sessions with IP and pool for the TUI table."""
         async with self._database.acquire() as connection:
             rows = await connection.fetch(
-                "SELECT threadid, username, ip::text AS ip, pool, hashrate, "
+                "SELECT threadid, username, host(ip) AS ip, pool, hashrate, "
                 "accepted, rejected FROM miner_sessions "
                 "WHERE expires_at > now() ORDER BY last_seen DESC, threadid"
             )

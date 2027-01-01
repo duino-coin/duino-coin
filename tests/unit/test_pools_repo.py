@@ -56,6 +56,10 @@ class FakeConnection:
         self.fetch_calls.append((query, args))
         return self.rows
 
+    async def fetchrow(self, query: str, *args: Any) -> dict[str, Any] | None:
+        self.fetch_calls.append((query, args))
+        return self.rows[0] if self.rows else None
+
     async def execute(self, query: str, *args: Any) -> str:
         self.execute_calls.append((query, args))
         return "OK"
@@ -144,11 +148,11 @@ async def test_login_pool_updates_status_and_clears_connections() -> None:
     query, args = connection.calls[0]
     assert query == (
         "UPDATE pools "
-        "SET host = $2, ip = $3, port = $4, status = 'True', connections = 0 "
-        "WHERE identifier = $1 "
+        "SET status = 'True', connections = 0 "
+        "WHERE identifier = $1 AND NOT disabled "
         "RETURNING identifier"
     )
-    assert args == ("pool-1", "2001:db8::1", IPv6Address("2001:db8::1"), 2812)
+    assert args == ("pool-1",)
 
 
 async def test_login_pool_reports_unknown_identifier() -> None:
@@ -184,7 +188,7 @@ async def test_record_sync_updates_pool_and_adds_blocks_atomically() -> None:
     assert query == (
         "UPDATE pools "
         "SET cpu = $2, ram = $3, connections = $4, lastsync = now() "
-        "WHERE identifier = $1 "
+        "WHERE identifier = $1 AND NOT disabled "
         "RETURNING identifier"
     )
     assert args == ("pool-1", 12.5, 40.0, 7)
@@ -251,8 +255,8 @@ async def test_get_settlement_target_maps_host_name() -> None:
     assert target.name == "Pool One"
     assert target.host == "pool.example"
     query, args = connection.fetch_calls[0]
-    assert "COALESCE(host, ip::text) AS host" in query
-    assert "FROM pools WHERE identifier = $1" in query
+    assert "COALESCE(host, host(ip)) AS host" in query
+    assert "FROM pools WHERE identifier = $1 AND NOT disabled" in query
     assert args == ("pool-1",)
 
     connection.rows = []
@@ -330,7 +334,7 @@ async def test_list_pools_maps_explicit_columns() -> None:
     )
     query, args = connection.fetch_calls[0]
     assert query == (
-        "SELECT identifier, name, host, ip::text AS ip, port, status, "
+        "SELECT identifier, name, host, host(ip) AS ip, port, status, "
         "hidden, cpu, ram, connections, lastsync, disabled "
         "FROM pools "
         "ORDER BY identifier"

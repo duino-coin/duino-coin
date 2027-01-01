@@ -50,6 +50,20 @@ redis.call("DEL", KEYS[1])
 return removed
 """
 
+_REVOKE_OTHER_SESSIONS_SCRIPT: Final = """
+local tokens = redis.call("SMEMBERS", KEYS[1])
+local removed = 0
+for _, token in ipairs(tokens) do
+    if token ~= ARGV[2] then
+        if redis.call("DEL", ARGV[1] .. token) == 1 then
+            removed = removed + 1
+        end
+        redis.call("SREM", KEYS[1], token)
+    end
+end
+return removed
+"""
+
 
 @dataclass(frozen=True, slots=True)
 class Session:
@@ -130,6 +144,21 @@ class SessionStore:
             1,
             session_user_key(username),
             SESSION_PREFIX,
+        )
+        if not isinstance(raw_result, int):
+            raise RuntimeError("unexpected user session revoke script response")
+        return raw_result
+
+    async def revoke_other_sessions(self, username: str, keep_token: str) -> int:
+        """Delete every session for a username except the caller's current token."""
+        if not username:
+            return 0
+        raw_result: object = await self._redis.eval(
+            _REVOKE_OTHER_SESSIONS_SCRIPT,
+            1,
+            session_user_key(username),
+            SESSION_PREFIX,
+            keep_token,
         )
         if not isinstance(raw_result, int):
             raise RuntimeError("unexpected user session revoke script response")

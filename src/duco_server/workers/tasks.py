@@ -155,11 +155,30 @@ async def run_miner_registry_task(ctx: dict[Any, Any]) -> int:
     return await worker.run_once()
 
 
+EXPORTER_LOCK_KEY: Final = "duco:exporter:lock"
+EXPORTER_LOCK_TTL_SECONDS: Final = 120
+
+
 async def run_exporter_task(ctx: dict[Any, Any]) -> ExportResult | None:
-    """Materialize SQLite/JSON REST read-models."""
+    """Materialize SQLite/JSON REST read-models, allowing only one run at a time."""
     context = _as_context(ctx)
     settings = context["settings"]
     database = context["database"]
+    redis = context["redis"]
+    lock_token = datetime.now(UTC).isoformat()
+    acquired = True
+    if hasattr(redis, "set"):
+        acquired = bool(
+            await redis.set(
+                EXPORTER_LOCK_KEY,
+                lock_token,
+                nx=True,
+                ex=EXPORTER_LOCK_TTL_SECONDS,
+            )
+        )
+        if not acquired:
+            logger.info("exporter run skipped: another export is still running")
+            return None
     worker = ExporterWorker(
         miners=MinerSessionRepository(database),
         transactions=TransactionRepository(database),
@@ -178,7 +197,16 @@ async def run_exporter_task(ctx: dict[Any, Any]) -> ExportResult | None:
         pool_rewards_file=Path(settings.pool_rewards_file),
         server_version=settings.server_ver,
     )
-    return await worker.run_once()
+    try:
+        return await worker.run_once()
+    finally:
+        if acquired and hasattr(redis, "delete"):
+            try:
+                current = await redis.get(EXPORTER_LOCK_KEY)
+                if current == lock_token:
+                    await redis.delete(EXPORTER_LOCK_KEY)
+            except Exception:
+                logger.warning("failed to release exporter lock", exc_info=True)
 
 
 async def run_promo_task(ctx: dict[Any, Any]) -> PromoRunResult:
@@ -193,7 +221,7 @@ async def run_promo_task(ctx: dict[Any, Any]) -> PromoRunResult:
 
 
 async def run_backup_task(ctx: dict[Any, Any]) -> BackupOutcome | None:
-    """Run the scheduled pgBackRest/WAL-G PITR backup."""
+    """Run the scheduled pgBackRest/WAL-G PITR backup and fail loudly on errors."""
     del ctx
     settings = get_backup_settings()
     worker = BackupWorker(
@@ -203,7 +231,10 @@ async def run_backup_task(ctx: dict[Any, Any]) -> BackupOutcome | None:
         pgdata=settings.backup_pgdata,
         binary=settings.backup_binary,
     )
-    return await worker.run_once()
+    outcome = await worker.run_once()
+    if outcome is None or not getattr(outcome, "succeeded", True):
+        raise RuntimeError("scheduled database backup failed; inspect worker logs")
+    return outcome
 
 
 async def run_backup_restore_check_task(

@@ -9,7 +9,14 @@ from typing import TYPE_CHECKING, Final
 
 from pydantic import BaseModel, SecretStr
 
-from duco_server.domain.pools import verify_pool_signature
+from duco_server.domain.pools import (
+    InvalidPoolHostError,
+    InvalidPoolIdentifierError,
+    InvalidPoolNameError,
+    InvalidPoolPortError,
+    build_pool_registration_request,
+    verify_pool_signature,
+)
 from duco_server.gateway.protocol import (
     PoolLoginAddCommand,
     PoolLoginCommand,
@@ -20,6 +27,7 @@ from duco_server.gateway.protocol import (
 from duco_server.infra.repos.pools import PoolRegistrationOutcome, PoolsRepository
 
 if TYPE_CHECKING:
+    from duco_server.gateway.ratelimit import RateLimiter
     from duco_server.infra.metrics import Metrics
     from duco_server.infra.pool_settlement import PoolSettlementService
 
@@ -36,7 +44,11 @@ POOL_SYNC_NO_POOL_RESPONSE: Final = "No PoolID provided"
 POOL_AUTH_FAILED_RESPONSE: Final = "NO,Password Incorrect"
 POOL_MANAGEMENT_DISABLED_RESPONSE: Final = "NO,Pool management disabled"
 POOL_INVALID_SIGNATURE_RESPONSE: Final = "NO,Invalid signature"
+POOL_INVALID_DATA_RESPONSE: Final = "NO,Invalid pool data"
+POOL_SETTLEMENT_FAILED_RESPONSE: Final = "NO,Settlement failed"
+POOL_LOGOUT_NOT_LOGGED_IN_RESPONSE: Final = "NO,Not logged in"
 POOL_LOGOUT_OK_RESPONSE: Final = "LogoutOK"
+POOL_RATE_LIMITED_RESPONSE: Final = "NO,Too many attempts, try again later"
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +71,7 @@ class PoolHandler:
         require_hmac_signature: bool = False,
         settlement: PoolSettlementService | None = None,
         metrics: Metrics | None = None,
+        rate_limiter: RateLimiter | None = None,
     ) -> None:
         self._pools = pools
         self._pool_password = pool_password
@@ -66,6 +79,7 @@ class PoolHandler:
         self._require_hmac_signature = require_hmac_signature
         self._settlement = settlement
         self._metrics = metrics
+        self._rate_limiter = rate_limiter
 
     async def handle_login(self, command: PoolLoginCommand) -> PoolLoginResult:
         """Mark a registered pool online when its protocol version is supported."""
@@ -106,42 +120,90 @@ class PoolHandler:
         )
         if not updated:
             return POOL_IDENTIFIER_NOT_FOUND_RESPONSE
+        pool_name = await self._pool_name(pool_identifier)
         if self._metrics is not None:
-            self._metrics.record_pool_sync(pool_identifier)
+            self._metrics.record_pool_sync(pool_name)
         if payload.post and self._settlement is not None:
             try:
                 await self._settlement.settle(pool_identifier)
             except Exception:
-                logger.exception("pool settlement failed for %s", pool_identifier)
+                logger.exception("pool settlement failed for %s", pool_name)
+                return POOL_SETTLEMENT_FAILED_RESPONSE
         return POOL_SYNC_OK_RESPONSE
 
-    async def handle_logout(self, command: PoolLogoutCommand) -> str:
-        """Mark the pool offline and return the legacy LogoutOK response."""
+    async def handle_logout(
+        self,
+        command: PoolLogoutCommand,
+        *,
+        pool_identifier: str | None = None,
+    ) -> str:
+        """Mark the connection's pool offline; identifiers are not bearer tokens for logout."""
+        if pool_identifier is None or pool_identifier != command.identifier:
+            return POOL_LOGOUT_NOT_LOGGED_IN_RESPONSE
         logged_out = await self._pools.logout_pool(command.identifier)
         if not logged_out:
             return POOL_IDENTIFIER_NOT_FOUND_RESPONSE
         return POOL_LOGOUT_OK_RESPONSE
 
-    async def handle_add(self, command: PoolLoginAddCommand) -> str:
+    async def handle_add(
+        self,
+        command: PoolLoginAddCommand,
+        *,
+        ip_addr: str | None = None,
+    ) -> str:
         """Register a new pool after verifying the shared management secret."""
+        limited = await self._check_management_limit(ip_addr)
+        if limited is not None:
+            return limited
         error = self._management_error(command.password)
         if error is not None:
             return error
         if not self._signature_ok(command.payload):
             return POOL_INVALID_SIGNATURE_RESPONSE
+        try:
+            request = build_pool_registration_request(
+                identifier=command.payload.identifier,
+                name=command.payload.name,
+                host=command.payload.host,
+                port=command.payload.port,
+                hidden=command.payload.hidden,
+            )
+        except (
+            InvalidPoolHostError,
+            InvalidPoolIdentifierError,
+            InvalidPoolNameError,
+            InvalidPoolPortError,
+        ):
+            return POOL_INVALID_DATA_RESPONSE
         outcome = await self._pools.add_pool(
-            identifier=command.payload.identifier,
-            name=command.payload.name,
-            host=command.payload.host,
-            port=command.payload.port,
-            hidden=command.payload.hidden,
+            identifier=request.identifier,
+            name=request.name,
+            host=request.host,
+            port=request.port,
+            hidden=request.hidden,
         )
         if outcome is PoolRegistrationOutcome.ALREADY_EXISTS:
             return POOL_IDENTIFIER_EXISTS_RESPONSE
         return POOL_LOGIN_OK_RESPONSE
 
-    async def handle_remove(self, command: PoolLoginRemoveCommand) -> str:
+    async def _pool_name(self, identifier: str) -> str:
+        getter = getattr(self._pools, "get_pool_name", None)
+        if callable(getter):
+            name = await getter(identifier)
+            if name:
+                return str(name)
+        return "unknown"
+
+    async def handle_remove(
+        self,
+        command: PoolLoginRemoveCommand,
+        *,
+        ip_addr: str | None = None,
+    ) -> str:
         """Delete a pool after verifying the shared management secret."""
+        limited = await self._check_management_limit(ip_addr)
+        if limited is not None:
+            return limited
         error = self._management_error(command.password)
         if error is not None:
             return error
@@ -166,6 +228,14 @@ class PoolHandler:
             signature if isinstance(signature, str) else None,
             self._hmac_secret.get_secret_value(),
         )
+
+    async def _check_management_limit(self, ip_addr: str | None) -> str | None:
+        if self._rate_limiter is None or not ip_addr:
+            return None
+        result = await self._rate_limiter.check_ip(ip_addr)
+        if not result.allowed:
+            return POOL_RATE_LIMITED_RESPONSE
+        return None
 
     def _management_error(self, supplied: str) -> str | None:
         if self._pool_password is None:

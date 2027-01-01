@@ -10,8 +10,10 @@ from decimal import Decimal
 
 from duco_server.config import get_admin_settings
 from duco_server.domain.accounts import InvalidUsernameError, validate_username
+from duco_server.gateway.sessions import SessionStore
 from duco_server.infra.db import Database
 from duco_server.infra.moderation_lists import ModerationFiles
+from duco_server.infra.redis import create_redis_client
 from duco_server.infra.repos.pools import PoolsRepository, PoolSummary
 from duco_server.infra.repos.users import UserRepository
 
@@ -63,6 +65,7 @@ async def execute_command(
     users: UserRepository,
     pools: PoolsRepository,
     moderation: ModerationFiles | None = None,
+    sessions: SessionStore | None = None,
     output: Callable[[str], None] = print,
 ) -> int:
     """Execute one parsed admin command and return a process exit code."""
@@ -144,6 +147,8 @@ async def execute_command(
         if not updated:
             output(f"User not found: {username}")
             return 1
+        if sessions is not None:
+            await sessions.revoke_user_sessions(username)
         output(f"Banned {username}")
         return 0
 
@@ -200,13 +205,16 @@ def _format_pool(pool: PoolSummary) -> str:
 async def _run_cli(args: argparse.Namespace) -> int:
     settings = get_admin_settings()
     database = await Database.connect(settings.database_url)
+    redis = create_redis_client(settings.redis_url)
     try:
         return await execute_command(
             args,
             users=UserRepository(database),
             pools=PoolsRepository(database),
+            sessions=SessionStore(redis),
         )
     finally:
+        await redis.aclose()
         await database.close()
 
 

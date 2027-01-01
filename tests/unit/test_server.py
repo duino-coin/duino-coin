@@ -239,8 +239,14 @@ class FakePools:
     logout_response: str = "LogoutOK"
     logout_calls: list[str] = field(default_factory=list)
 
-    async def handle_logout(self, command: object) -> str:
+    async def handle_logout(
+        self,
+        command: object,
+        *,
+        pool_identifier: str | None = None,
+    ) -> str:
         identifier = getattr(command, "identifier", "")
+        del pool_identifier
         self.logout_calls.append(str(identifier))
         return self.logout_response
 
@@ -260,11 +266,23 @@ class FakePools:
             return "No PoolID provided"
         return self.sync_response
 
-    async def handle_add(self, command: PoolLoginAddCommand) -> str:
+    async def handle_add(
+        self,
+        command: PoolLoginAddCommand,
+        *,
+        ip_addr: str | None = None,
+    ) -> str:
+        del ip_addr
         self.add_calls.append(command)
         return self.add_response
 
-    async def handle_remove(self, command: PoolLoginRemoveCommand) -> str:
+    async def handle_remove(
+        self,
+        command: PoolLoginRemoveCommand,
+        *,
+        ip_addr: str | None = None,
+    ) -> str:
+        del ip_addr
         self.remove_calls.append(command)
         return self.remove_response
 
@@ -384,6 +402,7 @@ def _make_server(
     idle_timeout: float = 1.0,
     command_timeout: float = 1.0,
     port: int = 2806,
+    trusted_proxy_networks: tuple[Any, ...] = (),
 ) -> tuple[GatewayServer, FakeAuth, FakeBalance, FakeConnectionLimiter]:
     auth_handler = auth or FakeAuth()
     account_handler = accounts or FakeAccounts()
@@ -405,6 +424,7 @@ def _make_server(
         port=port,
         idle_timeout=idle_timeout,
         command_timeout=command_timeout,
+        trusted_proxy_networks=trusted_proxy_networks,  # type: ignore[arg-type]
     )
     return server, auth_handler, balance_handler, connection_limiter
 
@@ -535,6 +555,72 @@ async def test_unterminated_pool_login_command_is_processed() -> None:
 
     assert writer.responses() == ["4.0", "LoginOK"]
     assert len(pools.login_calls) == 1
+
+
+class SlowChunkReader:
+    """Return one partial chunk, then stall like a slow TCP split."""
+
+    def __init__(self, first: bytes) -> None:
+        self.first = first
+        self.calls = 0
+
+    async def read(self, size: int) -> bytes:
+        del size
+        self.calls += 1
+        if self.calls == 1:
+            return self.first
+        await asyncio.sleep(0.08)
+        return b""
+
+
+async def test_partial_non_pool_command_is_not_executed() -> None:
+    send = FakeSend()
+    server, _, _, _ = _make_server(send=send)
+    reader = SlowChunkReader(b"SEND,thanks,bob,100")
+
+    await server.handle_connection(reader, FakeWriter())  # type: ignore[arg-type]
+
+    assert send.calls == []
+
+
+async def test_trusted_proxy_protocol_header_sets_client_ip() -> None:
+    from ipaddress import ip_network
+
+    auth = FakeAuth()
+    server, _, _, _ = _make_server(
+        auth=auth,
+        trusted_proxy_networks=(ip_network("127.0.0.1/32"),),
+    )
+    reader = FakeReader(
+        [
+            b"PROXY TCP4 203.0.113.5 10.0.0.1 12345 2806\r\n",
+            b"LOGI,alice,good\n",
+        ]
+    )
+
+    await server.handle_connection(reader, FakeWriter())  # type: ignore[arg-type]
+
+    assert auth.login_calls == [("alice", "good", "203.0.113.5")]
+
+
+async def test_logout_clears_bound_pool_identifier() -> None:
+    pools = FakePools()
+    server, _, _, _ = _make_server(pools=pools)
+    reader = FakeReader(
+        [
+            b'PoolLogin,{"host":"127.0.0.1","port":2811,'
+            b'"identifier":"pool-1","name":"Pool One","version":4}\n',
+            b"PoolLogout,pool-1\n",
+            b'PoolSync,{"blocks":{"blockIncrease":2},"cpu":1,"ram":2,'
+            b'"connections":3,"post":false}\n',
+        ]
+    )
+    writer = FakeWriter()
+
+    await server.handle_connection(reader, writer)  # type: ignore[arg-type]
+
+    assert writer.responses() == ["LoginOK", "LogoutOK", "No PoolID provided"]
+    assert pools.sync_calls[-1][1] is None
 
 
 async def test_connection_sends_greeting_when_configured() -> None:

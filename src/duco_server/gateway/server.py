@@ -8,6 +8,7 @@ import ssl
 import time
 from contextlib import suppress
 from dataclasses import dataclass
+from ipaddress import IPv4Network, IPv6Network, ip_address
 from typing import Final, assert_never
 
 from duco_server.gateway.handlers.accounts import AccountHandler
@@ -52,6 +53,9 @@ DEFAULT_PORT: Final = 2806
 DEFAULT_IDLE_TIMEOUT_SECONDS: Final = 60.0
 DEFAULT_COMMAND_TIMEOUT_SECONDS: Final = 10.0
 COMMAND_LINE_GRACE_SECONDS: Final = 0.05
+CONNECTION_RENEW_SECONDS: Final = 30.0
+PROXY_HEADER_TIMEOUT_SECONDS: Final = 5.0
+TrustedNetwork = IPv4Network | IPv6Network
 PROTOCOL_ERROR_RESPONSE: Final = "NO,Invalid request"
 INTERNAL_ERROR_RESPONSE: Final = "NO,Internal server error"
 TOO_MANY_CONNECTIONS_RESPONSE: Final = "NO,Too many connections"
@@ -84,6 +88,7 @@ class _DispatchResult:
     response: str
     new_session_token: str | None = None
     new_pool_identifier: str | None = None
+    clear_pool_identifier: bool = False
 
 
 class GatewayServer:
@@ -107,6 +112,7 @@ class GatewayServer:
         metrics: Metrics | None = None,
         ssl_context: ssl.SSLContext | None = None,
         greeting: str | None = None,
+        trusted_proxy_networks: tuple[TrustedNetwork, ...] = (),
     ) -> None:
         if not 0 <= port <= 65535:
             raise ValueError("port must be between 0 and 65535")
@@ -133,6 +139,7 @@ class GatewayServer:
         self._metrics = metrics
         self._ssl_context = ssl_context
         self._greeting = greeting
+        self._trusted_proxy_networks = trusted_proxy_networks
         self._server: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._writers: set[asyncio.StreamWriter] = set()
@@ -166,16 +173,16 @@ class GatewayServer:
         await server.serve_forever()
 
     async def close(self) -> None:
-        """Stop accepting connections, close clients and wait for their tasks."""
+        """Close clients first, then stop accepting and wait for their tasks."""
+        for writer in list(self._writers):
+            with suppress(Exception):
+                if not writer.is_closing():
+                    writer.close()
         server = self._server
         self._server = None
         if server is not None:
             server.close()
             await server.wait_closed()
-        for writer in list(self._writers):
-            with suppress(Exception):
-                if not writer.is_closing():
-                    writer.close()
         tasks = list(self._tasks)
         if tasks:
             done, pending = await asyncio.wait(tasks, timeout=5.0)
@@ -204,6 +211,18 @@ class GatewayServer:
         """Process one client connection until EOF, timeout or protocol failure."""
         correlation_token = set_correlation_id()
         peer_ip = _peer_ip(writer)
+        if self._is_trusted_proxy(peer_ip):
+            try:
+                proxied_ip = await asyncio.wait_for(
+                    _read_proxy_protocol_ip(reader),
+                    timeout=PROXY_HEADER_TIMEOUT_SECONDS,
+                )
+            except (TimeoutError, ValueError, asyncio.IncompleteReadError, OSError):
+                await _close_writer(writer)
+                reset_correlation_id(correlation_token)
+                return
+            if proxied_ip is not None:
+                peer_ip = proxied_ip
         if not await self._connection_limiter.acquire(peer_ip):
             if self._metrics is not None:
                 self._metrics.record_error("gateway", "too_many_connections")
@@ -212,6 +231,10 @@ class GatewayServer:
             reset_correlation_id(correlation_token)
             return
 
+        renew_slot = getattr(self._connection_limiter, "renew", None)
+        renew_task: asyncio.Task[None] | None = None
+        if callable(renew_slot):
+            renew_task = asyncio.create_task(self._renew_connection_slot(peer_ip))
         self._writers.add(writer)
         if self._metrics is not None:
             self._metrics.connection_opened()
@@ -293,12 +316,18 @@ class GatewayServer:
                     if session_token is not None and session_token != dispatched.new_session_token:
                         await self._revoke_session(session_token)
                     session_token = dispatched.new_session_token
+                if dispatched.clear_pool_identifier:
+                    pool_identifier = None
                 if dispatched.new_pool_identifier is not None:
                     pool_identifier = dispatched.new_pool_identifier
 
                 if not await self._safe_write(writer, dispatched.response):
                     break
         finally:
+            if renew_task is not None:
+                renew_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await renew_task
             if session_token is not None:
                 await self._revoke_session(session_token)
             self._writers.discard(writer)
@@ -312,6 +341,30 @@ class GatewayServer:
             )
             await _close_writer(writer)
             reset_correlation_id(correlation_token)
+
+    def _is_trusted_proxy(self, peer_ip: str) -> bool:
+        if not self._trusted_proxy_networks or peer_ip == "unknown":
+            return False
+        try:
+            address = ip_address(peer_ip)
+        except ValueError:
+            return False
+        return any(address in network for network in self._trusted_proxy_networks)
+
+    async def _renew_connection_slot(self, peer_ip: str) -> None:
+        renew = getattr(self._connection_limiter, "renew", None)
+        if not callable(renew):
+            return
+        while True:
+            await asyncio.sleep(CONNECTION_RENEW_SECONDS)
+            try:
+                if not await renew(peer_ip):
+                    return
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("failed to renew connection slot", exc_info=True)
+                return
 
     async def _read_raw_line(
         self,
@@ -333,12 +386,15 @@ class GatewayServer:
                 chunk = await asyncio.wait_for(read(MAX_LINE_BYTES + 2), timeout=timeout)
             except TimeoutError:
                 if pending:
-                    line = bytes(pending)
+                    if _allows_unterminated_line(pending):
+                        line = bytes(pending)
+                        pending.clear()
+                        return line
                     pending.clear()
-                    return line
+                    continue
                 return b""
             if not chunk:
-                if pending:
+                if pending and _allows_unterminated_line(pending):
                     line = bytes(pending)
                     pending.clear()
                     return line
@@ -396,7 +452,14 @@ class GatewayServer:
                 new_pool_identifier=login_result.identifier,
             )
         if isinstance(command, PoolLogoutCommand):
-            return _DispatchResult(response=await self._pools.handle_logout(command))
+            logout_response = await self._pools.handle_logout(
+                command,
+                pool_identifier=pool_identifier,
+            )
+            return _DispatchResult(
+                response=logout_response,
+                clear_pool_identifier=logout_response == "LogoutOK",
+            )
         if isinstance(command, PoolSyncCommand):
             return _DispatchResult(
                 response=await self._pools.handle_sync(
@@ -405,9 +468,11 @@ class GatewayServer:
                 )
             )
         if isinstance(command, PoolLoginAddCommand):
-            return _DispatchResult(response=await self._pools.handle_add(command))
+            return _DispatchResult(response=await self._pools.handle_add(command, ip_addr=ip_addr))
         if isinstance(command, PoolLoginRemoveCommand):
-            return _DispatchResult(response=await self._pools.handle_remove(command))
+            return _DispatchResult(
+                response=await self._pools.handle_remove(command, ip_addr=ip_addr)
+            )
         if isinstance(command, VerCommand):
             return _DispatchResult(response=self._misc.handle_ver())
         if isinstance(command, PingCommand):
@@ -453,6 +518,31 @@ class GatewayServer:
         except (ConnectionError, OSError):
             return False
         return True
+
+
+def _allows_unterminated_line(pending: bytes | bytearray) -> bool:
+    """Only legacy pool login/logout may omit the trailing newline."""
+    data = bytes(pending)
+    return data.startswith((b"PoolLogin,", b"PoolLogout,"))
+
+
+async def _read_proxy_protocol_ip(reader: asyncio.StreamReader) -> str | None:
+    """Parse a HAProxy PROXY protocol v1 header and return the real client IP."""
+    raw = await reader.readline()
+    if not raw:
+        raise ValueError("missing PROXY header")
+    text = raw.decode("latin-1").strip()
+    parts = text.split(" ")
+    if len(parts) < 2 or parts[0] != "PROXY":
+        raise ValueError("invalid PROXY header")
+    if parts[1] == "UNKNOWN":
+        return None
+    if parts[1] not in ("TCP4", "TCP6") or len(parts) != 6:
+        raise ValueError("invalid PROXY header")
+    try:
+        return str(ip_address(parts[2]))
+    except ValueError as exc:
+        raise ValueError("invalid PROXY source address") from exc
 
 
 def _command_metric_name(command: Command) -> str:

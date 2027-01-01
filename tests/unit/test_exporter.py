@@ -648,8 +648,9 @@ def test_legacy_read_model_writers_create_app_sqlite_files(tmp_path: Path) -> No
     )
 
     assert _rows(
-        users_db, "SELECT username, password, balance, created, rig_verified FROM Users"
-    ) == [("alice", "$2b$hash", 12.5, "29/12/2026 12:00:00", "yes@1798545600.0@admin")]
+        users_db,
+        "SELECT username, password, miner_password, balance, created, rig_verified FROM Users",
+    ) == [("alice", "", None, 12.5, "29/12/2026 12:00:00", "yes@1798545600.0@admin")]
     assert _rows(cards_db, "SELECT key, username, value FROM Cards") == [("KEY1", "alice", 5.0)]
     assert _rows(limits_db, "SELECT username, exlimit FROM Limits") == [("alice", 500.0)]
     assert _rows(alts_db, "SELECT ip_addr, usernames, change FROM alt_accounts") == [

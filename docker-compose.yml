@@ -23,7 +23,14 @@ services:
     image: redis:7-alpine
     container_name: duco_redis
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?REDIS_PASSWORD must be set}"
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - "${REDIS_PASSWORD:?REDIS_PASSWORD must be set}"
     ports:
       - "127.0.0.1:6379:6379"
     volumes:
@@ -31,10 +38,25 @@ services:
     networks:
       - duco_net
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep PONG"]
       interval: 30s
       timeout: 5s
       retries: 3
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: duco_migrate
+    restart: "no"
+    env_file:
+      - .env
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - duco_net
 
   gateway:
     build:
@@ -47,12 +69,15 @@ services:
     environment:
       HEALTH_HOST: 0.0.0.0
       HEALTH_PORT: 8080
+      TRUSTED_PROXY_CIDRS: 172.30.0.10/32
     command: ["python", "-m", "duco_server.main"]
     expose:
       - "2806-2815"
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -74,6 +99,8 @@ services:
       EXPORTER_JAILED_FILE: /data/config/jailed.txt
     command: ["arq", "duco_server.workers.tasks.WorkerSettings"]
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -90,6 +117,7 @@ services:
     restart: unless-stopped
     environment:
       DUCO_GATEWAY_HOST: ${DUCO_GATEWAY_HOST:-gateway}
+      DUCO_DOMAIN: ${DUCO_DOMAIN:-:80}
     ports:
       - "2806-2815:2806-2815"
       - "${DUCO_HTTP_BIND:-127.0.0.1}:80:80"
@@ -100,11 +128,15 @@ services:
       - caddy_data:/data
       - caddy_config:/config
     networks:
-      - duco_net
+      duco_net:
+        ipv4_address: 172.30.0.10
 
 networks:
   duco_net:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
 
 volumes:
   postgres_data:

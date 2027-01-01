@@ -115,7 +115,7 @@ async def test_transfer_locks_accounts_updates_balances_and_records_transaction(
 
     fetch_query, fetch_args = connection.fetch_calls[0]
     assert fetch_query == (
-        "SELECT username, balance FROM users "
+        "SELECT username, balance, ban FROM users "
         "WHERE username = ANY($1::text[]) "
         "ORDER BY username FOR UPDATE"
     )
@@ -229,6 +229,27 @@ async def test_transfer_rejects_self_transfer_before_touching_database(
     assert outcome == TransferOutcome(status=TransferOutcomeStatus.SELF_TRANSFER)
     assert pool.acquire_count == 0
     assert connection.fetch_calls == []
+    assert connection.execute_calls == []
+
+
+async def test_transfer_rejects_banned_sender_without_writing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository, connection, _ = _repository()
+    connection.rows = [
+        {"username": "alice", "balance": Decimal("10"), "ban": 1},
+        {"username": "bob", "balance": Decimal("1"), "ban": 0},
+    ]
+    monkeypatch.setattr(transactions_module, "token_hex", lambda _: "ef" * 20)
+
+    outcome = await repository.transfer(
+        sender="alice",
+        recipient="bob",
+        amount=Decimal("1"),
+        memo="test",
+    )
+
+    assert outcome == TransferOutcome(status=TransferOutcomeStatus.BANNED)
     assert connection.execute_calls == []
 
 

@@ -237,15 +237,37 @@ python -m duco_server.workers.etl --legacy-dir /path/to/master-server --tables u
 
 ## Docker deployment
 
+Required `.env` values: `DATABASE_URL`, `REDIS_URL` (must include `REDIS_PASSWORD`),
+`HMAC_SECRET`, `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, and optionally `DUCO_DOMAIN`
+(without it Caddy only serves HTTP on `:80`). Do not push a `.env` file to git.
+
 ```bash
 docker compose up -d --build
 ```
 
-Compose builds the multi-stage `Dockerfile` and runs `postgres`, `redis`, `gateway`
-(health port `127.0.0.1:8080`), `worker` (`arq duco_server.workers.tasks.WorkerSettings`)
-and `caddy` (TCP `2806-2815` plus HTTP/HTTPS `80`/`443` for `/pool_sync/` and
-`/poolsyncdata/`). The worker stores exporter read-models in the `worker_data:/data`
-volume (`EXPORTER_OUTPUT_DIR`, `EXPORTER_PUBLIC_DIR`).
+Compose builds the multi-stage `Dockerfile` and runs `migrate` (`alembic upgrade head`
+before the gateway/worker start), `postgres`, `redis` (password-protected), `gateway`
+(health port `127.0.0.1:8080`, trusting PROXY protocol only from Caddy's fixed address
+`172.30.0.10`), `worker` (`arq duco_server.workers.tasks.WorkerSettings`) and `caddy`
+(TCP `2806-2815` with PROXY protocol v1, plus HTTP/HTTPS `80`/`443` for `/pool_sync/`
+and `/poolsyncdata/`). Enable `TLS_CERTFILE`/`TLS_KEYFILE` or terminate TLS before
+sending real user passwords. The worker stores exporter read-models in the
+`worker_data:/data` volume (`EXPORTER_OUTPUT_DIR`, `EXPORTER_PUBLIC_DIR`); exported
+legacy user rows intentionally omit password hashes and miner PINs.
+
+Pool settlement changes:
+
+- Legacy `{"username": amount}` reward uploads require an explicit `batch_id`
+  (multipart field or query parameter); use the batch schema for automatic IDs.
+- Malformed reward entries are skipped and reported instead of rejecting the batch.
+- Reward amounts are capped per entry and per batch; disable pools stop accepting
+  login, sync and settlement.
+- `PoolLogin` no longer changes a pool's registered host/port; `PoolLogout` only works
+  on the connection that logged in as that pool.
+
+Legacy ETL refuses to import into a non-empty `users` table unless `--overwrite` is
+passed; use `--overwrite` only for an intentional re-import, then compare the reported
+balance total.
 
 ## REST API contract test
 

@@ -7,12 +7,13 @@ import logging
 import signal
 from collections.abc import Sequence
 from dataclasses import dataclass
+from ipaddress import ip_network
 from pathlib import Path
 
 import httpx
 from redis.asyncio import Redis as AsyncRedis
 
-from duco_server.config import Settings, get_settings, parse_ports
+from duco_server.config import Settings, get_settings, parse_cidrs, parse_ports
 from duco_server.gateway.balance_cache import BalanceCache
 from duco_server.gateway.handlers.accounts import AccountHandler
 from duco_server.gateway.handlers.auth import AuthHandler
@@ -155,8 +156,12 @@ class GatewayApplication:
                 require_hmac_signature=settings.pool_require_hmac,
                 settlement=settlement,
                 metrics=metrics,
+                rate_limiter=rate_limiter,
             )
             misc = MiscHandler(server_ver=settings.server_ver)
+            trusted_proxy_networks = tuple(
+                ip_network(cidr) for cidr in parse_cidrs(settings.trusted_proxy_cidrs)
+            )
             servers = tuple(
                 GatewayServer(
                     auth=auth,
@@ -171,6 +176,7 @@ class GatewayApplication:
                     metrics=metrics,
                     ssl_context=server_ssl_context,
                     greeting=settings.server_ver,
+                    trusted_proxy_networks=trusted_proxy_networks,
                 )
                 for port in parse_ports(settings.ports)
             )
