@@ -1,6 +1,6 @@
 <!--
 *** Official Duino-Coin website README
-*** by Kristian (Tech1k) and Revox, 2021-2026
+*** by Kristian (Tech1k) and Revox, 2021-2027
 -->
 
 <a href="https://duinocoin.com">
